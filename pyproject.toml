@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aquant"
+version = "0.1.0"
+description = "A股本地量化策略研究与回测软件（免费数据源、本地运行、确定性日线账本）"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "baostock>=0.9.4",
+    "duckdb>=1.1.0",
+    "jinja2>=3.1.4",
+    "numpy>=1.26.4",
+    "pandas>=2.2.2",
+    "requests>=2.32.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+aquant = "aquant.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
