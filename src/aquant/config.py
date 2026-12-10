@@ -14,6 +14,10 @@ MONEY_QUANT = Decimal("0.01")
 MAINBOARD_LOT_SIZE = 100
 
 # 历史费率调整生效日（按成交日查表）
+# 2015-08-01 起，中国结算将沪深 A 股过户费统一调整为按成交金额 0.002%（双向）收取；
+# 印花税自 2008-09-19 起为卖方单边 0.1%，2023-08-28 起减半至 0.05%。
+# 更早历史存在按面值/差异化经手费口径，v0.1 明确仅覆盖 2015-08-01 及之后交易日。
+FEE_SCHEDULE_START_DATE = date(2015, 8, 1)
 TRANSFER_FEE_UNIFIED_DATE = date(2022, 4, 29)  # 沪深 A 股过户费统一下调至双向 0.001%
 STAMP_TAX_CUT_DATE = date(2023, 8, 28)  # 印花税仅卖方，由 0.1% 下调至 0.05%
 
@@ -146,6 +150,13 @@ def validate_v01_security_scope(
         )
 
     if security_info is not None:
+        info_sym = normalize_symbol(security_info.symbol)
+        if info_sym != sym:
+            raise UnsupportedScopeError(
+                sym,
+                trade_date,
+                f"证券元数据标的 ({info_sym}) 与请求标的 ({sym}) 不一致。",
+            )
         if security_info.exchange != ex:
             raise UnsupportedScopeError(
                 sym,
@@ -169,21 +180,52 @@ def validate_v01_security_scope(
             pass
 
 
-def get_transfer_fee_rate(trade_date: date, exchange: str) -> Decimal:
-    """按成交日查表获取沪深 A 股过户费率（双向）。"""
+def validate_fee_schedule_date(
+    trade_date: date,
+    symbol: Optional[str] = None,
+    exchange: Optional[str] = None,
+) -> None:
+    """确认成交日处于 v0.1 已核实的历史费率生效区间（2015-08-01 及之后）。"""
+    if trade_date < FEE_SCHEDULE_START_DATE:
+        label = symbol or (f"EXCHANGE:{exchange}" if exchange else "UNKNOWN")
+        raise UnsupportedScopeError(
+            label,
+            trade_date,
+            f"交易日早于 v0.1 已核实历史费率起始日 {FEE_SCHEDULE_START_DATE.isoformat()}"
+            "（2015-08-01 起沪深过户费统一按成交金额 0.002% 双向计收，更早历史费率规则暂未覆盖）。",
+        )
+
+
+def get_transfer_fee_rate(
+    trade_date: date,
+    exchange: str,
+    symbol: Optional[str] = None,
+) -> Decimal:
+    """按成交日查表获取沪深 A 股过户费率（买卖双向适用）。"""
+    validate_fee_schedule_date(trade_date, symbol=symbol, exchange=exchange)
+    if exchange not in ("SH", "SZ"):
+        raise UnsupportedScopeError(
+            symbol or f"EXCHANGE:{exchange}",
+            trade_date,
+            f"v0.1 过户费表仅支持沪深交易所（SH/SZ），当前为 {exchange!r}。",
+        )
     if trade_date >= TRANSFER_FEE_UNIFIED_DATE:
-        return Decimal("0.00001")  # 0.001%（成交金额十万分之一，双向）
-    # 2022-04-29 之前：沪市 0.002%，深市无单独过户费（含在经手费/结算费中）
-    return Decimal("0.00002") if exchange == "SH" else Decimal("0")
+        return Decimal("0.00001")  # 2022-04-29 起：沪深统一 0.001%（十万分之一，双向）
+    return Decimal("0.00002")  # 2015-08-01 ~ 2022-04-28：沪深统一 0.002%（十万分之二，双向）
 
 
-def get_stamp_tax_rate(trade_date: date, side: Side) -> Decimal:
+def get_stamp_tax_rate(
+    trade_date: date,
+    side: Side,
+    symbol: Optional[str] = None,
+) -> Decimal:
     """按成交日查表获取印花税率（仅卖方征收）。"""
+    validate_fee_schedule_date(trade_date, symbol=symbol)
     if side != Side.SELL:
         return Decimal("0")
     if trade_date >= STAMP_TAX_CUT_DATE:
         return Decimal("0.0005")  # 2023-08-28 起减半至 0.05%
-    return Decimal("0.001")  # 2023-08-28 前为 0.1%
+    return Decimal("0.001")  # 2015-08-01 ~ 2023-08-27：卖方 0.1%
 
 
 def calculate_fees(
@@ -193,8 +235,10 @@ def calculate_fees(
     exchange: str,
     commission_rate: Decimal = Decimal("0.0003"),
     min_commission: Decimal = Decimal("5.00"),
+    symbol: Optional[str] = None,
 ) -> FeeBreakdown:
     """按成交日查表计算分项费用（佣金、过户费、印花税），分项精确到分。"""
+    validate_fee_schedule_date(trade_date, symbol=symbol, exchange=exchange)
     if amount <= 0:
         zero = Decimal("0.00")
         return FeeBreakdown(
@@ -210,10 +254,10 @@ def calculate_fees(
     raw_comm = round_money(amount * commission_rate)
     commission = max(round_money(min_commission), raw_comm)
 
-    transfer_rate = get_transfer_fee_rate(trade_date, exchange)
+    transfer_rate = get_transfer_fee_rate(trade_date, exchange, symbol=symbol)
     transfer_fee = round_money(amount * transfer_rate)
 
-    stamp_rate = get_stamp_tax_rate(trade_date, side)
+    stamp_rate = get_stamp_tax_rate(trade_date, side, symbol=symbol)
     stamp_tax = round_money(amount * stamp_rate)
 
     total_fee = round_money(commission + transfer_fee + stamp_tax)

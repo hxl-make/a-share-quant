@@ -29,6 +29,9 @@ class SnapshotMetadata:
     degraded_notes: tuple[str, ...]
     created_at: str
     status: str
+    has_independent_calendar: bool = True
+    has_corp_actions: bool = True
+    has_security_status: bool = True
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,109 @@ class SnapshotBundle:
     bars: tuple[DailyBar, ...]
     trading_calendar: tuple[date, ...]
     corp_actions: tuple[CorporateAction, ...]
+
+
+def validate_snapshot_for_backtest(
+    bundle: SnapshotBundle,
+    symbol: str,
+    start_date: date,
+    end_date: date,
+) -> None:
+    """正式回测共用入口校验：核对标的、日期覆盖、事件/状态/独立日历完整性与缺口。"""
+    sym = normalize_symbol(symbol)
+    if start_date > end_date:
+        raise ValueError(f"回测开始日期 ({start_date}) 不能晚于结束日期 ({end_date})。")
+
+    meta = bundle.metadata
+    meta_sym = normalize_symbol(meta.symbol)
+    if meta_sym != sym:
+        raise DataIntegrityError(
+            sym,
+            None,
+            f"快照 {meta.snapshot_id} 的标的为 {meta_sym}，与请求的 {sym} 不匹配，拒绝加载。",
+        )
+
+    if bundle.security_info is None:
+        raise DataIntegrityError(
+            sym,
+            None,
+            f"快照 {meta.snapshot_id} 缺少证券基础信息（security_info），无法验证板块与状态。",
+        )
+    sec_sym = normalize_symbol(bundle.security_info.symbol)
+    if sec_sym != sym:
+        raise DataIntegrityError(
+            sym,
+            None,
+            f"快照 {meta.snapshot_id} 证券元数据标的 ({sec_sym}) 与请求标的 ({sym}) 不一致。",
+        )
+
+    for b in bundle.bars:
+        b_sym = normalize_symbol(b.symbol)
+        if b_sym != sym:
+            raise DataIntegrityError(
+                sym,
+                b.trade_date,
+                f"快照 {meta.snapshot_id} 含有不匹配标的 {b_sym} 的日线记录。",
+            )
+    for a in bundle.corp_actions:
+        a_sym = normalize_symbol(a.symbol)
+        if a_sym != sym:
+            raise DataIntegrityError(
+                sym,
+                a.ex_date,
+                f"快照 {meta.snapshot_id} 含有不匹配标的 {a_sym} 的公司行为记录。",
+            )
+
+    missing_caps: list[str] = []
+    if not meta.has_independent_calendar:
+        missing_caps.append("独立交易所日历")
+    if not meta.has_corp_actions:
+        missing_caps.append("公司行为/分红除权数据")
+    if not meta.has_security_status:
+        missing_caps.append("每日停牌与 ST 状态")
+
+    if meta.status != "VALID" or meta.fallback_used or missing_caps:
+        detail_parts: list[str] = []
+        if missing_caps:
+            detail_parts.append("缺少: " + "、".join(missing_caps))
+        if meta.degraded_notes:
+            detail_parts.append("; ".join(meta.degraded_notes))
+        detail_suffix = f"（{' | '.join(detail_parts)}）" if detail_parts else ""
+        raise DataIntegrityError(
+            sym,
+            None,
+            f"快照 {meta.snapshot_id}（来源={meta.primary_source}, 状态={meta.status}）"
+            f"不满足正式回测完整性要求，禁止仅凭降级/价量快照生成正式盈亏报告{detail_suffix}。"
+            "请恢复主源重拉完整快照或指定已有 VALID 快照。",
+        )
+
+    if meta.start_date > start_date or meta.end_date < end_date:
+        bad_date = start_date if meta.start_date > start_date else end_date
+        raise DataIntegrityError(
+            sym,
+            bad_date,
+            f"快照 {meta.snapshot_id} 覆盖区间为 {meta.start_date.isoformat()}..{meta.end_date.isoformat()}，"
+            f"未覆盖请求的 {start_date.isoformat()}..{end_date.isoformat()}。",
+        )
+
+    expected_days = sorted(d for d in set(bundle.trading_calendar) if start_date <= d <= end_date)
+    if not expected_days:
+        raise DataIntegrityError(
+            sym,
+            start_date,
+            f"快照 {meta.snapshot_id} 在请求区间 {start_date.isoformat()}..{end_date.isoformat()} 内无有效开市日历。",
+        )
+
+    bar_dates = {b.trade_date for b in bundle.bars if start_date <= b.trade_date <= end_date}
+    missing_days = sorted(set(expected_days) - bar_dates)
+    if missing_days:
+        preview = ", ".join(d.isoformat() for d in missing_days[:5])
+        more = f" 等共 {len(missing_days)} 天" if len(missing_days) > 5 else f"（共 {len(missing_days)} 天）"
+        raise DataIntegrityError(
+            sym,
+            missing_days[0],
+            f"快照 {meta.snapshot_id} 在请求区间 {start_date.isoformat()}..{end_date.isoformat()} 缺失已知开市日行情: {preview}{more}。",
+        )
 
 
 class DataStore:
@@ -62,16 +168,37 @@ class DataStore:
         fallback_used: bool = False,
         degraded_notes: Sequence[str] = (),
         snapshot_id: Optional[str] = None,
+        has_independent_calendar: Optional[bool] = None,
+        has_corp_actions: Optional[bool] = None,
+        has_security_status: Optional[bool] = None,
     ) -> SnapshotMetadata:
         """先在内存完成全量校验，再以短时写锁单事务写入 DuckDB；失败自动回滚不覆盖旧快照。"""
         sym = normalize_symbol(symbol)
+        if start_date > end_date:
+            raise ValueError(f"快照开始日期 ({start_date}) 不能晚于结束日期 ({end_date})。")
         if not bars:
             raise DataIntegrityError(sym, None, "待入库日线行情为空，拒绝写入快照。")
 
-        # 入库前完整性检查（重复键、OHLC 合法性）
+        if security_info is not None:
+            sec_sym = normalize_symbol(security_info.symbol)
+            if sec_sym != sym:
+                raise DataIntegrityError(
+                    sym,
+                    None,
+                    f"证券基础信息标的 ({sec_sym}) 与快照标的 ({sym}) 不一致。",
+                )
+
+        # 入库前完整性检查（标的、重复键、OHLC 合法性）
         seen_dates: set[date] = set()
         sorted_bars = sorted(bars, key=lambda b: b.trade_date)
         for b in sorted_bars:
+            b_sym = normalize_symbol(b.symbol)
+            if b_sym != sym:
+                raise DataIntegrityError(
+                    sym,
+                    b.trade_date,
+                    f"待入库日线标的 ({b_sym}) 与快照标的 ({sym}) 不一致。",
+                )
             if b.trade_date in seen_dates:
                 raise DataIntegrityError(sym, b.trade_date, "待入库日线存在重复交易日。")
             seen_dates.add(b.trade_date)
@@ -81,11 +208,66 @@ class DataStore:
                 if b.high < max(b.open, b.close, b.low) or b.low > min(b.open, b.close, b.high):
                     raise DataIntegrityError(sym, b.trade_date, "待入库日线 OHLC 高低关系异常。")
 
+        for a in corp_actions:
+            a_sym = normalize_symbol(a.symbol)
+            if a_sym != sym:
+                raise DataIntegrityError(
+                    sym,
+                    a.ex_date,
+                    f"待入库公司行为标的 ({a_sym}) 与快照标的 ({sym}) 不一致。",
+                )
+
+        eff_has_cal = (not fallback_used) if has_independent_calendar is None else bool(has_independent_calendar)
+        eff_has_actions = (not fallback_used) if has_corp_actions is None else bool(has_corp_actions)
+        eff_has_status = (not fallback_used) if has_security_status is None else bool(has_security_status)
+
+        unique_cal = sorted(set(trading_calendar))
+        expected_open_days = [d for d in unique_cal if start_date <= d <= end_date]
+        missing_days = sorted(set(expected_open_days) - seen_dates)
+
+        notes_list = list(degraded_notes)
+        if not fallback_used:
+            if security_info is None:
+                raise DataIntegrityError(sym, None, "正式快照缺少证券基础信息（security_info），拒绝写入 VALID 快照。")
+            if not eff_has_cal or not expected_open_days:
+                raise DataIntegrityError(
+                    sym,
+                    start_date,
+                    f"正式快照缺少覆盖 {start_date.isoformat()}..{end_date.isoformat()} 的独立交易所开市日历，拒绝写入 VALID 快照。",
+                )
+            if not eff_has_actions:
+                raise DataIntegrityError(sym, None, "正式快照缺少公司行为/除权因子完整核验结果，拒绝写入 VALID 快照。")
+            if not eff_has_status:
+                raise DataIntegrityError(sym, None, "正式快照缺少每日交易与 ST 状态，拒绝写入 VALID 快照。")
+            if missing_days:
+                preview = ", ".join(d.isoformat() for d in missing_days[:5])
+                more = f" 等共 {len(missing_days)} 天" if len(missing_days) > 5 else f"（共 {len(missing_days)} 天）"
+                raise DataIntegrityError(
+                    sym,
+                    missing_days[0],
+                    f"请求区间 {start_date.isoformat()}..{end_date.isoformat()} 缺失已知开市日行情，拒绝写入 VALID 快照: {preview}{more}。",
+                )
+        elif missing_days:
+            preview = ", ".join(d.isoformat() for d in missing_days[:5])
+            notes_list.append(
+                f"降级快照缺失 {len(missing_days)} 个已知开市日行情: {preview}"
+            )
+
         cutoff_date = sorted_bars[-1].trade_date
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         sid = snapshot_id or f"snap_{sym.replace('.', '_')}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
-        notes_tuple = tuple(degraded_notes)
-        status = "DEGRADED" if (fallback_used or notes_tuple) else "VALID"
+        notes_tuple = tuple(notes_list)
+        is_complete = (
+            not fallback_used
+            and not notes_tuple
+            and eff_has_cal
+            and eff_has_actions
+            and eff_has_status
+            and security_info is not None
+            and bool(expected_open_days)
+            and not missing_days
+        )
+        status = "VALID" if is_complete else "DEGRADED"
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = duckdb.connect(str(self.db_path), read_only=False)
@@ -97,8 +279,9 @@ class DataStore:
                     """
                     INSERT INTO snapshots (
                         snapshot_id, symbol, start_date, end_date, cutoff_date,
-                        primary_source, fallback_used, degraded_notes, created_at, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        primary_source, fallback_used, degraded_notes, created_at, status,
+                        has_independent_calendar, has_corp_actions, has_security_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         sid,
@@ -111,6 +294,9 @@ class DataStore:
                         json.dumps(list(notes_tuple), ensure_ascii=False),
                         now_iso,
                         status,
+                        eff_has_cal,
+                        eff_has_actions,
+                        eff_has_status,
                     ],
                 )
 
@@ -160,7 +346,6 @@ class DataStore:
                     ],
                 )
 
-                unique_cal = sorted(set(trading_calendar))
                 if unique_cal:
                     conn.executemany(
                         "INSERT INTO trade_cal (snapshot_id, trade_date, is_open) VALUES (?, ?, ?)",
@@ -173,8 +358,8 @@ class DataStore:
                         INSERT INTO corp_actions (
                             snapshot_id, symbol, ex_date, record_date, pay_date, share_listing_date,
                             cash_div_per_share, bonus_ratio, transfer_ratio, allotment_ratio,
-                            allotment_price, ex_ref_price, action_type, source
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            allotment_price, ex_ref_price, price_factor, action_type, source
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         [
                             [
@@ -190,6 +375,7 @@ class DataStore:
                                 a.allotment_ratio,
                                 a.allotment_price,
                                 a.ex_ref_price,
+                                a.price_factor,
                                 a.action_type,
                                 a.source,
                             ]
@@ -215,7 +401,15 @@ class DataStore:
             degraded_notes=notes_tuple,
             created_at=now_iso,
             status=status,
+            has_independent_calendar=eff_has_cal,
+            has_corp_actions=eff_has_actions,
+            has_security_status=eff_has_status,
         )
+
+    @staticmethod
+    def _table_columns(conn: duckdb.DuckDBPyConnection, table_name: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
+        return {str(r[1]) for r in rows}
 
     def find_latest_snapshot(
         self,
@@ -223,6 +417,7 @@ class DataStore:
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
         prefer_valid: bool = True,
+        require_valid: bool = False,
     ) -> Optional[SnapshotMetadata]:
         """以只读方式查找最新符合条件的本地快照（默认优先返回 VALID 完整快照）。"""
         if not self.db_path.exists():
@@ -230,6 +425,13 @@ class DataStore:
         sym = normalize_symbol(symbol)
         conn = duckdb.connect(str(self.db_path), read_only=True)
         try:
+            snap_cols = self._table_columns(conn, "snapshots")
+            has_cap_cols = {
+                "has_independent_calendar",
+                "has_corp_actions",
+                "has_security_status",
+            }.issubset(snap_cols)
+
             clauses = ["symbol = ?"]
             params: list[object] = [sym]
             if start_date is not None:
@@ -238,14 +440,27 @@ class DataStore:
             if end_date is not None:
                 clauses.append("end_date >= ?")
                 params.append(end_date)
+            if require_valid:
+                clauses.append("status = 'VALID'")
+                clauses.append("fallback_used = FALSE")
+                if has_cap_cols:
+                    clauses.append("has_independent_calendar = TRUE")
+                    clauses.append("has_corp_actions = TRUE")
+                    clauses.append("has_security_status = TRUE")
+
             order_sql = (
                 "ORDER BY CASE WHEN status = 'VALID' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
                 if prefer_valid
                 else "ORDER BY created_at DESC LIMIT 1"
             )
+            select_caps = (
+                ", has_independent_calendar, has_corp_actions, has_security_status "
+                if has_cap_cols
+                else " "
+            )
             sql = (
                 "SELECT snapshot_id, symbol, start_date, end_date, cutoff_date, "
-                "primary_source, fallback_used, degraded_notes, created_at, status "
+                f"primary_source, fallback_used, degraded_notes, created_at, status{select_caps}"
                 f"FROM snapshots WHERE {' AND '.join(clauses)} "
                 f"{order_sql}"
             )
@@ -263,10 +478,21 @@ class DataStore:
 
         conn = duckdb.connect(str(self.db_path), read_only=True)
         try:
+            snap_cols = self._table_columns(conn, "snapshots")
+            has_cap_cols = {
+                "has_independent_calendar",
+                "has_corp_actions",
+                "has_security_status",
+            }.issubset(snap_cols)
+            select_caps = (
+                ", has_independent_calendar, has_corp_actions, has_security_status"
+                if has_cap_cols
+                else ""
+            )
             meta_row = conn.execute(
-                """
+                f"""
                 SELECT snapshot_id, symbol, start_date, end_date, cutoff_date,
-                       primary_source, fallback_used, degraded_notes, created_at, status
+                       primary_source, fallback_used, degraded_notes, created_at, status{select_caps}
                 FROM snapshots WHERE snapshot_id = ?
                 """,
                 [snapshot_id],
@@ -333,34 +559,68 @@ class DataStore:
             ).fetchall()
             trading_calendar = tuple(r[0] for r in cal_rows)
 
-            act_rows = conn.execute(
-                """
-                SELECT symbol, ex_date, record_date, pay_date, share_listing_date,
-                       cash_div_per_share, bonus_ratio, transfer_ratio, allotment_ratio,
-                       allotment_price, ex_ref_price, action_type, source
-                FROM corp_actions WHERE snapshot_id = ? AND symbol = ?
-                ORDER BY ex_date ASC
-                """,
-                [snapshot_id, metadata.symbol],
-            ).fetchall()
-            corp_actions = tuple(
-                CorporateAction(
-                    symbol=r[0],
-                    ex_date=r[1],
-                    record_date=r[2],
-                    pay_date=r[3],
-                    share_listing_date=r[4],
-                    cash_div_per_share=Decimal(str(r[5])),
-                    bonus_ratio=Decimal(str(r[6])),
-                    transfer_ratio=Decimal(str(r[7])),
-                    allotment_ratio=Decimal(str(r[8])),
-                    allotment_price=Decimal(str(r[9])),
-                    ex_ref_price=Decimal(str(r[10])) if r[10] is not None else None,
-                    action_type=str(r[11]),
-                    source=str(r[12]),
+            act_cols = self._table_columns(conn, "corp_actions")
+            has_price_factor = "price_factor" in act_cols
+            if has_price_factor:
+                act_rows = conn.execute(
+                    """
+                    SELECT symbol, ex_date, record_date, pay_date, share_listing_date,
+                           cash_div_per_share, bonus_ratio, transfer_ratio, allotment_ratio,
+                           allotment_price, ex_ref_price, price_factor, action_type, source
+                    FROM corp_actions WHERE snapshot_id = ? AND symbol = ?
+                    ORDER BY ex_date ASC
+                    """,
+                    [snapshot_id, metadata.symbol],
+                ).fetchall()
+                corp_actions = tuple(
+                    CorporateAction(
+                        symbol=r[0],
+                        ex_date=r[1],
+                        record_date=r[2],
+                        pay_date=r[3],
+                        share_listing_date=r[4],
+                        cash_div_per_share=Decimal(str(r[5])),
+                        bonus_ratio=Decimal(str(r[6])),
+                        transfer_ratio=Decimal(str(r[7])),
+                        allotment_ratio=Decimal(str(r[8])),
+                        allotment_price=Decimal(str(r[9])),
+                        ex_ref_price=Decimal(str(r[10])) if r[10] is not None else None,
+                        price_factor=Decimal(str(r[11])) if r[11] is not None else None,
+                        action_type=str(r[12]),
+                        source=str(r[13]),
+                    )
+                    for r in act_rows
                 )
-                for r in act_rows
-            )
+            else:
+                act_rows = conn.execute(
+                    """
+                    SELECT symbol, ex_date, record_date, pay_date, share_listing_date,
+                           cash_div_per_share, bonus_ratio, transfer_ratio, allotment_ratio,
+                           allotment_price, ex_ref_price, action_type, source
+                    FROM corp_actions WHERE snapshot_id = ? AND symbol = ?
+                    ORDER BY ex_date ASC
+                    """,
+                    [snapshot_id, metadata.symbol],
+                ).fetchall()
+                corp_actions = tuple(
+                    CorporateAction(
+                        symbol=r[0],
+                        ex_date=r[1],
+                        record_date=r[2],
+                        pay_date=r[3],
+                        share_listing_date=r[4],
+                        cash_div_per_share=Decimal(str(r[5])),
+                        bonus_ratio=Decimal(str(r[6])),
+                        transfer_ratio=Decimal(str(r[7])),
+                        allotment_ratio=Decimal(str(r[8])),
+                        allotment_price=Decimal(str(r[9])),
+                        ex_ref_price=Decimal(str(r[10])) if r[10] is not None else None,
+                        price_factor=None,
+                        action_type=str(r[11]),
+                        source=str(r[12]),
+                    )
+                    for r in act_rows
+                )
 
             return SnapshotBundle(
                 metadata=metadata,
@@ -375,6 +635,15 @@ class DataStore:
     @staticmethod
     def _row_to_metadata(row: tuple) -> SnapshotMetadata:
         notes_raw = json.loads(row[7]) if row[7] else []
+        fallback_used = bool(row[6])
+        if len(row) >= 13:
+            has_cal = bool(row[10])
+            has_act = bool(row[11])
+            has_st = bool(row[12])
+        else:
+            has_cal = not fallback_used
+            has_act = not fallback_used
+            has_st = not fallback_used
         return SnapshotMetadata(
             snapshot_id=str(row[0]),
             symbol=str(row[1]),
@@ -382,8 +651,11 @@ class DataStore:
             end_date=row[3],
             cutoff_date=row[4],
             primary_source=str(row[5]),
-            fallback_used=bool(row[6]),
+            fallback_used=fallback_used,
             degraded_notes=tuple(str(x) for x in notes_raw),
             created_at=str(row[8]),
             status=str(row[9]),
+            has_independent_calendar=has_cal,
+            has_corp_actions=has_act,
+            has_security_status=has_st,
         )

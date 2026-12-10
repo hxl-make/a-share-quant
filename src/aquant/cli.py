@@ -18,11 +18,17 @@ from aquant.config import (
     normalize_symbol,
 )
 from aquant.data.fetcher import fetch_and_freeze_snapshot, load_or_fetch_snapshot
-from aquant.data.store import DataStore, SnapshotBundle
+from aquant.data.store import DataStore, SnapshotBundle, validate_snapshot_for_backtest
 from aquant.engine.ledger import DailyLedgerEngine
 from aquant.models import BacktestConfig, BacktestResult
 from aquant.report.html import export_csvs, generate_html_report
-from aquant.strategies import get_strategy, list_strategies
+from aquant.strategies import (
+    Strategy,
+    discover_strategies,
+    get_strategy,
+    list_strategies,
+    load_strategy_from_file,
+)
 
 
 def _parse_iso_date(text: str) -> date:
@@ -40,17 +46,38 @@ def _filter_bundle_window(
     return bars, cal, acts
 
 
+def _resolve_strategy(
+    strategy_arg: Optional[str],
+    strategy_file: Optional[str] = None,
+) -> Strategy:
+    """按注册名称或单文件路径解析策略实例（支持自动发现与 --strategy-file）。"""
+    discover_strategies()
+    if strategy_file:
+        return load_strategy_from_file(strategy_file, strategy_name=strategy_arg)
+
+    if strategy_arg:
+        candidate_path = Path(strategy_arg)
+        if strategy_arg.lower().endswith(".py") or (candidate_path.exists() and candidate_path.is_file()):
+            return load_strategy_from_file(candidate_path)
+        return get_strategy(strategy_arg)
+
+    return get_strategy("ma_cross")
+
+
 def _run_and_report(
     bundle: SnapshotBundle,
     symbol: str,
     start_date: date,
     end_date: date,
-    strategy_name: str,
+    strategy: Strategy,
     initial_cash: Decimal,
     slippage_ticks: int,
     output_dir: Path,
     report_name: Optional[str] = None,
 ) -> tuple[BacktestResult, Path, dict[str, Path]]:
+    # demo 与 backtest 共用入口：强制核对标的、日期覆盖、事件/状态/独立日历完整性，禁止降级源出具正式盈亏
+    validate_snapshot_for_backtest(bundle, symbol=symbol, start_date=start_date, end_date=end_date)
+
     bars, cal, acts = _filter_bundle_window(bundle, start_date, end_date)
     meta = bundle.metadata
 
@@ -66,7 +93,6 @@ def _run_and_report(
         data_cutoff_date=meta.cutoff_date,
         degraded_warnings=meta.degraded_notes,
     )
-    strategy = get_strategy(strategy_name)
     result = DailyLedgerEngine().run(
         config=config,
         strategy=strategy,
@@ -76,7 +102,10 @@ def _run_and_report(
         trading_calendar=cal,
     )
 
-    stem = report_name or f"{symbol.replace('.', '_')}_{strategy_name}_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}"
+    stem = (
+        report_name
+        or f"{symbol.replace('.', '_')}_{strategy.name}_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}"
+    )
     html_path = generate_html_report(
         result=result,
         output_path=output_dir / f"{stem}.html",
@@ -117,6 +146,9 @@ def _print_summary(result: BacktestResult, html_path: Path, csv_paths: dict[str,
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # 建立 CLI 参数前自动发现本地策略模块
+    available_strategies = discover_strategies()
+
     parser = argparse.ArgumentParser(
         prog="aquant",
         description="aquant v0.1 — A股本地免费量化策略研究与回测工具",
@@ -154,9 +186,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD")
     p_bt.add_argument(
         "--strategy",
-        default="ma_cross",
-        choices=list_strategies(),
-        help=f"策略名称（可用: {', '.join(list_strategies())}）",
+        default=None,
+        help=(
+            f"策略名称（已自动发现: {', '.join(available_strategies)}；默认 ma_cross），"
+            "也可直接传入单个策略 .py 文件路径"
+        ),
+    )
+    p_bt.add_argument(
+        "--strategy-file",
+        default=None,
+        help="直接指定单个本地策略 .py 文件路径（新增单文件策略无需修改包内任何文件）",
     )
     p_bt.add_argument("--cash", default=str(DEFAULT_INITIAL_CASH), help="初始资金（默认 100000.00）")
     p_bt.add_argument("--slippage-ticks", type=int, default=1, help="滑点档位（默认 1 档=0.01 元）")
@@ -190,13 +229,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 snapshot_id=args.snapshot_id,
                 offline=args.offline,
                 refresh=args.refresh,
+                require_valid=True,
             )
             result, html_path, csv_paths = _run_and_report(
                 bundle=bundle,
                 symbol=sym,
                 start_date=DEFAULT_DEMO_START,
                 end_date=DEFAULT_DEMO_END,
-                strategy_name="ma_cross",
+                strategy=get_strategy("ma_cross"),
                 initial_cash=Decimal(str(args.cash)),
                 slippage_ticks=args.slippage_ticks,
                 output_dir=Path(args.output_dir),
@@ -229,6 +269,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sym = normalize_symbol(args.symbol)
             start_d = _parse_iso_date(args.start)
             end_d = _parse_iso_date(args.end)
+            strategy = _resolve_strategy(args.strategy, strategy_file=args.strategy_file)
             bundle = load_or_fetch_snapshot(
                 store=store,
                 symbol=sym,
@@ -237,13 +278,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 snapshot_id=args.snapshot_id,
                 offline=args.offline,
                 refresh=args.refresh,
+                require_valid=True,
             )
             result, html_path, csv_paths = _run_and_report(
                 bundle=bundle,
                 symbol=sym,
                 start_date=start_d,
                 end_date=end_d,
-                strategy_name=args.strategy,
+                strategy=strategy,
                 initial_cash=Decimal(str(args.cash)),
                 slippage_ticks=args.slippage_ticks,
                 output_dir=Path(args.output_dir),

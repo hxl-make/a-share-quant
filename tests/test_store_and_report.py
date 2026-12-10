@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from aquant.cli import main as cli_main
 from aquant.config import DataIntegrityError
-from aquant.data.store import DataStore
+from aquant.data.baostock_src import _query_corp_actions
+from aquant.data.fetcher import fetch_and_freeze_snapshot, load_or_fetch_snapshot
+from aquant.data.store import DataStore, validate_snapshot_for_backtest
 from aquant.data.tencent_src import EndpointForbiddenError, fetch_raw_bars_from_tencent
 from aquant.engine.ledger import DailyLedgerEngine
 from aquant.models import (
@@ -192,3 +199,534 @@ def test_tencent_fallback_unit_conversion_and_403_stop() -> None:
             fetch_raw_bars_from_tencent("600000.SH", date(2024, 1, 2), date(2024, 1, 3), max_retries=2)
         # 403 必须立即停用，绝不重试
         assert m_403.call_count == 1
+
+
+def test_price_only_degraded_snapshot_blocked_from_formal_backtest_and_demo(tmp_path: Path) -> None:
+    """PR #3 [1] 回归：主源断开时仅含价量的腾讯降级快照禁止在 demo / backtest 出具正式盈亏。"""
+    db_path = tmp_path / "degraded.duckdb"
+    out_dir = tmp_path / "reports"
+    store = DataStore(db_path)
+    bars = _sample_bars("600000.SH")
+    start_d, end_d = bars[0].trade_date, bars[-1].trade_date
+
+    # 1) 模拟主源断开、通过 fetch 降级写入腾讯价量快照 -> 状态必为 DEGRADED 且缺少事件/状态/独立日历
+    with (
+        patch("aquant.data.fetcher.fetch_from_baostock", side_effect=RuntimeError("BaoStock offline")),
+        patch("aquant.data.fetcher.fetch_raw_bars_from_tencent", return_value=tuple(bars)),
+    ):
+        degraded_bundle = fetch_and_freeze_snapshot(
+            store, "600000.SH", start_d, end_d, allow_tencent_fallback=True
+        )
+    assert degraded_bundle.metadata.status == "DEGRADED"
+    assert degraded_bundle.metadata.fallback_used is True
+    assert degraded_bundle.metadata.has_corp_actions is False
+    assert degraded_bundle.metadata.has_security_status is False
+    assert degraded_bundle.metadata.has_independent_calendar is False
+
+    # 2) 用 backtest（指定快照 ID 或离线或主源断开在线）均必须被拒绝且不产出正式报告
+    rc_sid = cli_main(
+        [
+            "--db",
+            str(db_path),
+            "backtest",
+            "--symbol",
+            "600000.SH",
+            "--start",
+            start_d.isoformat(),
+            "--end",
+            end_d.isoformat(),
+            "--snapshot-id",
+            degraded_bundle.metadata.snapshot_id,
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_sid == 1
+    assert not list(out_dir.glob("*.html"))
+
+    rc_off = cli_main(
+        [
+            "--db",
+            str(db_path),
+            "backtest",
+            "--symbol",
+            "600000.SH",
+            "--start",
+            start_d.isoformat(),
+            "--end",
+            end_d.isoformat(),
+            "--offline",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_off == 1
+
+    with (
+        patch("aquant.data.fetcher.fetch_from_baostock", side_effect=RuntimeError("BaoStock offline")),
+        patch("aquant.data.fetcher.fetch_raw_bars_from_tencent", return_value=tuple(bars)),
+    ):
+        rc_online = cli_main(
+            [
+                "--db",
+                str(db_path),
+                "backtest",
+                "--symbol",
+                "600000.SH",
+                "--start",
+                start_d.isoformat(),
+                "--end",
+                end_d.isoformat(),
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+    assert rc_online == 1
+    assert not list(out_dir.glob("*.html"))
+
+    # 3) demo 共用入口同样拒绝 DEGRADED 价量快照
+    rc_demo = cli_main(
+        [
+            "--db",
+            str(db_path),
+            "demo",
+            "--snapshot-id",
+            degraded_bundle.metadata.snapshot_id,
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_demo == 1
+
+
+def test_explicit_snapshot_id_validates_symbol_and_date_range(tmp_path: Path) -> None:
+    """PR #3 [2] 回归：指定快照 ID 必须核对标的（同交易所不同股票亦拒绝）与请求起止日期覆盖。"""
+    db_path = tmp_path / "mismatch.duckdb"
+    out_dir = tmp_path / "reports"
+    store = DataStore(db_path)
+    bars = _sample_bars("600000.SH")
+    sec = SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10))
+    meta = store.write_snapshot(
+        symbol="600000.SH",
+        start_date=bars[0].trade_date,
+        end_date=bars[-1].trade_date,
+        bars=bars,
+        trading_calendar=[b.trade_date for b in bars],
+        corp_actions=[],
+        security_info=sec,
+        primary_source="baostock",
+    )
+
+    # 1) 同交易所不同股票（601318.SH 指定 600000.SH 的快照）-> 必须拒绝
+    with pytest.raises(DataIntegrityError) as exc_sym:
+        load_or_fetch_snapshot(
+            store, "601318.SH", bars[0].trade_date, bars[-1].trade_date, snapshot_id=meta.snapshot_id
+        )
+    assert "600000.SH" in str(exc_sym.value) and "601318.SH" in str(exc_sym.value)
+
+    rc_sym = cli_main(
+        [
+            "--db",
+            str(db_path),
+            "backtest",
+            "--symbol",
+            "601318.SH",
+            "--start",
+            bars[0].trade_date.isoformat(),
+            "--end",
+            bars[-1].trade_date.isoformat(),
+            "--snapshot-id",
+            meta.snapshot_id,
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc_sym == 1
+    assert not list(out_dir.glob("*.html"))
+
+    # 2) 扩大开始日期或扩大结束日期 -> 均必须拒绝
+    earlier = bars[0].trade_date - timedelta(days=5)
+    later = bars[-1].trade_date + timedelta(days=5)
+    with pytest.raises(DataIntegrityError):
+        load_or_fetch_snapshot(store, "600000.SH", earlier, bars[-1].trade_date, snapshot_id=meta.snapshot_id)
+    with pytest.raises(DataIntegrityError):
+        load_or_fetch_snapshot(store, "600000.SH", bars[0].trade_date, later, snapshot_id=meta.snapshot_id)
+
+    # 3) 同一标的的严格子区间 -> 正常通过
+    sub_bundle = load_or_fetch_snapshot(
+        store, "600000.SH", bars[2].trade_date, bars[-3].trade_date, snapshot_id=meta.snapshot_id
+    )
+    assert sub_bundle.metadata.snapshot_id == meta.snapshot_id
+
+
+def test_incomplete_trading_day_coverage_rejected_for_leading_middle_and_trailing_gaps(tmp_path: Path) -> None:
+    """PR #3 [3] 回归：4 个已知开市日出现首、中、尾任意缺口均不得写成 VALID，也不得被引擎隐式补成停牌。"""
+    store = DataStore(tmp_path / "gaps.duckdb")
+    sec = SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10))
+    d1, d2, d3, d4 = date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)
+    cal = [d1, d2, d3, d4]
+
+    def mk(d: date, suspended: bool = False) -> DailyBar:
+        return DailyBar(
+            symbol="600000.SH",
+            trade_date=d,
+            open=Decimal("10.00"),
+            high=Decimal("10.00"),
+            low=Decimal("10.00"),
+            close=Decimal("10.00"),
+            preclose=Decimal("10.00"),
+            volume=0 if suspended else 1_000_000,
+            amount=Decimal("0") if suspended else Decimal("10000000.00"),
+            is_suspended=suspended,
+        )
+
+    b1, b2, b3, b4 = mk(d1), mk(d2), mk(d3), mk(d4)
+    engine = DailyLedgerEngine()
+    cfg = BacktestConfig(symbol="600000.SH", start_date=d1, end_date=d4)
+
+    # 首缺（缺 D1）、中缺（缺 D2）、尾缺（缺 D4）、中+尾缺（仅传 D1, D3）均必须报错
+    gap_cases = [
+        ([b2, b3, b4], "2024-01-02"),
+        ([b1, b3, b4], "2024-01-03"),
+        ([b1, b2, b3], "2024-01-05"),
+        ([b1, b3], "2024-01-03"),
+    ]
+    for partial_bars, expected_missing in gap_cases:
+        with pytest.raises(DataIntegrityError) as exc_store:
+            store.write_snapshot(
+                symbol="600000.SH",
+                start_date=d1,
+                end_date=d4,
+                bars=partial_bars,
+                trading_calendar=cal,
+                corp_actions=[],
+                security_info=sec,
+                primary_source="baostock",
+            )
+        assert expected_missing in str(exc_store.value)
+
+        with pytest.raises(DataIntegrityError) as exc_eng:
+            engine.run(cfg, MaCrossStrategy(), partial_bars, security_info=sec, trading_calendar=cal)
+        assert expected_missing in str(exc_eng.value)
+
+    # 只有显式携带独立停牌证据（is_suspended=True）的完整 4 天才允许写入 VALID 并运行
+    valid_meta = store.write_snapshot(
+        symbol="600000.SH",
+        start_date=d1,
+        end_date=d4,
+        bars=[b1, mk(d2, suspended=True), b3, b4],
+        trading_calendar=cal,
+        corp_actions=[],
+        security_info=sec,
+        primary_source="baostock",
+    )
+    assert valid_meta.status == "VALID"
+    bundle = store.load_snapshot(valid_meta.snapshot_id)
+    validate_snapshot_for_backtest(bundle, "600000.SH", d1, d4)
+    res = engine.run(cfg, MaCrossStrategy(), bundle.bars, security_info=bundle.security_info, trading_calendar=bundle.trading_calendar)
+    assert [e.trade_date for e in res.daily_equity] == cal
+    assert res.daily_equity[1].is_suspended is True
+
+
+class _FakeBSResult:
+    """模拟 BaoStock ResultData（支持初始错误与迭代翻页中途报错）。"""
+
+    def __init__(
+        self,
+        fields: list[str],
+        rows: list[list[str]],
+        error_code: str = "0",
+        error_msg: str = "success",
+        fail_after_rows: int | None = None,
+        fail_code: str = "10002007",
+        fail_msg: str = "pagination network error",
+    ) -> None:
+        self.fields = fields
+        self._rows = rows
+        self._idx = -1
+        self.error_code = error_code
+        self.error_msg = error_msg
+        self._fail_after_rows = fail_after_rows
+        self._fail_code = fail_code
+        self._fail_msg = fail_msg
+
+    def next(self) -> bool:
+        next_idx = self._idx + 1
+        if self._fail_after_rows is not None and next_idx >= self._fail_after_rows:
+            self.error_code = self._fail_code
+            self.error_msg = self._fail_msg
+            return False
+        if next_idx < len(self._rows):
+            self._idx = next_idx
+            return True
+        return False
+
+    def get_row_data(self) -> list[str]:
+        return self._rows[self._idx]
+
+
+def test_baostock_adjust_factor_failure_and_mid_iteration_error_not_swallowed() -> None:
+    """PR #3 [7] & [8] 回归：除权因子查询失败/迭代中途失败必须抛错；缺失派息日/上市日保留 None 不回填除息日。"""
+    div_fields = [
+        "code",
+        "dividRegistDate",
+        "dividOperateDate",
+        "dividPayDate",
+        "dividStockMarketDate",
+        "dividCashPsBeforeTax",
+        "dividStocksPs",
+        "dividReserveToStockPs",
+    ]
+    adj_fields = ["code", "dividOperateDate", "foreAdjustFactor", "backAdjustFactor", "adjustFactor"]
+
+    # 1) 分红明细空 + query_adjust_factor 返回业务错误 -> 必须抛错（绝不当成无事件）
+    with (
+        patch("aquant.data.baostock_src.bs.query_dividend_data", return_value=_FakeBSResult(div_fields, [])),
+        patch(
+            "aquant.data.baostock_src.bs.query_adjust_factor",
+            return_value=_FakeBSResult(adj_fields, [], error_code="-1", error_msg="service busy"),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="query_adjust_factor"):
+            _query_corp_actions("600000.SH", "sh.600000", date(2024, 1, 1), date(2024, 12, 31))
+
+    # 2) query_adjust_factor 初始 error_code="0"，迭代 1 行后翻页失败 -> 必须抛错
+    with (
+        patch("aquant.data.baostock_src.bs.query_dividend_data", return_value=_FakeBSResult(div_fields, [])),
+        patch(
+            "aquant.data.baostock_src.bs.query_adjust_factor",
+            return_value=_FakeBSResult(
+                adj_fields,
+                [["sh.600000", "1999-11-10", "0.07", "1.000000", "1.000000"]],
+                fail_after_rows=1,
+            ),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="query_adjust_factor"):
+            _query_corp_actions("600000.SH", "sh.600000", date(2024, 1, 1), date(2024, 12, 31))
+
+    # 3) 查询成功且确实无事件 -> 返回空列表与空警告
+    with (
+        patch("aquant.data.baostock_src.bs.query_dividend_data", return_value=_FakeBSResult(div_fields, [])),
+        patch("aquant.data.baostock_src.bs.query_adjust_factor", return_value=_FakeBSResult(adj_fields, [])),
+    ):
+        acts, warns = _query_corp_actions("600000.SH", "sh.600000", date(2024, 1, 1), date(2024, 3, 29))
+        assert acts == [] and warns == []
+
+    # 4) 上游缺失 dividPayDate 与 dividStockMarketDate -> 必须保留 None，不得回填为 dividOperateDate
+    div_missing_dates = [
+        ["sh.600000", "2024-07-17", "2024-07-18", "", "", "0.321", "0.10", "0"],
+    ]
+    adj_ok = [
+        ["sh.600000", "2023-07-21", "0.89", "11.949786", "11.949786"],
+        ["sh.600000", "2024-07-18", "0.92", "12.388310", "12.388310"],
+    ]
+    with (
+        patch("aquant.data.baostock_src.bs.query_dividend_data", return_value=_FakeBSResult(div_fields, div_missing_dates)),
+        patch("aquant.data.baostock_src.bs.query_adjust_factor", return_value=_FakeBSResult(adj_fields, adj_ok)),
+    ):
+        acts, warns = _query_corp_actions("600000.SH", "sh.600000", date(2024, 7, 1), date(2024, 7, 31))
+        assert len(acts) == 1
+        assert warns == []
+        assert acts[0].record_date == date(2024, 7, 17)
+        assert acts[0].ex_date == date(2024, 7, 18)
+        assert acts[0].pay_date is None
+        assert acts[0].share_listing_date is None
+        assert acts[0].price_factor is not None
+
+
+def test_cli_discovers_single_file_strategy_in_fresh_process(tmp_path: Path) -> None:
+    """PR #3 [12] 回归：新进程 CLI 能自动发现仅新增 1 个策略文件的策略，以及 --strategy-file 单文件入口。"""
+    db_path = tmp_path / "cli_strat.duckdb"
+    out_dir = tmp_path / "reports"
+    store = DataStore(db_path)
+    bars = _sample_bars("600000.SH")
+    sec = SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10))
+    store.write_snapshot(
+        symbol="600000.SH",
+        start_date=bars[0].trade_date,
+        end_date=bars[-1].trade_date,
+        bars=bars,
+        trading_calendar=[b.trade_date for b in bars],
+        corp_actions=[],
+        security_info=sec,
+        primary_source="baostock",
+    )
+
+    strat_code = '''"""测试单文件自动发现策略。"""
+from decimal import Decimal
+from aquant.models import OrderIntent, PortfolioView, Side, StrategyMarketView
+from aquant.strategies.base import Strategy, register_strategy
+
+@register_strategy
+class TempAutoDiscoverStrategy(Strategy):
+    name = "temp_auto_discover"
+
+    def on_close(self, view: StrategyMarketView, portfolio: PortfolioView) -> list[OrderIntent]:
+        if len(view.dates) == 1 and not portfolio.has_position:
+            return [OrderIntent(symbol=view.symbol, side=Side.BUY, signal_date=view.as_of, target_weight=Decimal("0.50"))]
+        return []
+'''
+
+    # 方式 1：在 src/aquant/strategies/ 仅新增 1 个文件（不改 __init__.py），新进程调用 CLI --strategy temp_auto_discover
+    import aquant.strategies as strat_pkg
+
+    pkg_dir = Path(strat_pkg.__file__).parent
+    drop_file = pkg_dir / "_tmp_drop_in_test_only.py"
+    # 注意：非下划线开头才会被自动发现
+    drop_file = pkg_dir / "tmp_drop_in_strategy_test.py"
+    try:
+        drop_file.write_text(strat_code, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "aquant",
+                "--db",
+                str(db_path),
+                "backtest",
+                "--symbol",
+                "600000.SH",
+                "--start",
+                bars[0].trade_date.isoformat(),
+                "--end",
+                bars[-1].trade_date.isoformat(),
+                "--strategy",
+                "temp_auto_discover",
+                "--offline",
+                "--output-dir",
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "temp_auto_discover" in proc.stdout
+        assert any(p.name.endswith(".html") and "temp_auto_discover" in p.name for p in out_dir.iterdir())
+    finally:
+        if drop_file.exists():
+            drop_file.unlink()
+
+    # 方式 2：仓库外独立单个策略文件，新进程调用 --strategy-file
+    standalone_file = tmp_path / "my_standalone_strat.py"
+    standalone_file.write_text(
+        strat_code.replace("temp_auto_discover", "standalone_demo"),
+        encoding="utf-8",
+    )
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "aquant",
+            "--db",
+            str(db_path),
+            "backtest",
+            "--symbol",
+            "600000.SH",
+            "--start",
+            bars[0].trade_date.isoformat(),
+            "--end",
+            bars[-1].trade_date.isoformat(),
+            "--strategy-file",
+            str(standalone_file),
+            "--offline",
+            "--output-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc2.returncode == 0, f"stdout={proc2.stdout}\nstderr={proc2.stderr}"
+    assert "standalone_demo" in proc2.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch launcher test")
+def test_run_demo_bat_detects_python_exe_without_py_launcher(tmp_path: Path) -> None:
+    """PR #3 [11] 回归：PATH 中无 py.exe、仅有 64 位 python.exe 时，run_demo.bat 能正确检测并执行。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    bat_src = repo_root / "run_demo.bat"
+    assert bat_src.exists()
+
+    # 在隔离临时目录布置 run_demo.bat + 已有 .venv（复用当前 64 位 Python 3.12）+ 离线快照
+    sandbox = tmp_path / "bat_sandbox"
+    sandbox.mkdir()
+    shutil.copy2(bat_src, sandbox / "run_demo.bat")
+
+    # 准备只含 python.exe 的目录，同时将 PATH 限定为该目录 + System32（排除 C:\Windows\py.exe）
+    py_dir = Path(sys.executable).parent
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    restricted_path = f"{py_dir};{system32}"
+
+    # 预置 .venv\Scripts\python.exe（使用轻量包装 bat/或指向当前 python 的 venv）避免联网安装耗时；
+    # 先验证前半段：不依赖预置 .venv 也能走过无 py.exe 的 Python 检测逻辑
+    env = os.environ.copy()
+    env["PATH"] = restricted_path
+    env["AQUANT_NO_PAUSE"] = "1"
+    env["AQUANT_NO_OPEN"] = "1"
+
+    # 先验证该受限 PATH 确实没有 py.exe 但有 python.exe
+    chk_py = subprocess.run(["where", "py"], env=env, capture_output=True, text=True)
+    chk_python = subprocess.run(["where", "python"], env=env, capture_output=True, text=True)
+    assert chk_py.returncode != 0
+    assert chk_python.returncode == 0
+
+    # 在沙箱预置虚拟环境 python 并透传当前 venv 的 site-packages，确保 run_demo.bat 完整跑完检测并调用 aquant demo --offline
+    import site
+
+    venv_scripts = sandbox / ".venv" / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    shutil.copy2(sys.executable, venv_scripts / "python.exe")
+    src_venv_cfg = Path(sys.executable).parent.parent / "pyvenv.cfg"
+    if src_venv_cfg.exists():
+        shutil.copy2(src_venv_cfg, sandbox / ".venv" / "pyvenv.cfg")
+    py_paths = [str(repo_root / "src")] + [p for p in site.getsitepackages() if Path(p).exists()]
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+    # 为沙箱写入覆盖默认 demo 区间（2023-11-01..2024-03-29）的本地 VALID 快照
+    demo_store = DataStore(sandbox / "data" / "aquant.duckdb")
+    demo_bars: list[DailyBar] = []
+    cur = date(2023, 11, 1)
+    prev = Decimal("6.60")
+    while cur <= date(2024, 3, 29):
+        if cur.weekday() < 5:
+            demo_bars.append(
+                DailyBar(
+                    symbol="600000.SH",
+                    trade_date=cur,
+                    open=prev,
+                    high=prev,
+                    low=prev,
+                    close=prev,
+                    preclose=prev,
+                    volume=1_000_000,
+                    amount=prev * Decimal(1_000_000),
+                )
+            )
+        cur += timedelta(days=1)
+    demo_store.write_snapshot(
+        symbol="600000.SH",
+        start_date=date(2023, 11, 1),
+        end_date=date(2024, 3, 29),
+        bars=demo_bars,
+        trading_calendar=[b.trade_date for b in demo_bars],
+        corp_actions=[],
+        security_info=SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10)),
+        primary_source="baostock",
+    )
+
+    proc = subprocess.run(
+        ["cmd.exe", "/c", str(sandbox / "run_demo.bat"), "--offline"],
+        cwd=str(sandbox),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert "[1/3] 检测到 Python 环境: python" in proc.stdout, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

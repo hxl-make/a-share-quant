@@ -14,28 +14,54 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
-from typing import Sequence
+from typing import Optional, Sequence
 
 from aquant.config import DataIntegrityError, UnsupportedScopeError
+from aquant.engine.rules import compute_ex_ref_price
 from aquant.models import CorporateAction, DailyBar
 
 ONE = Decimal("1")
 
 
 def compute_step_factor(prev_raw_close: Decimal, action: CorporateAction) -> Decimal:
-    """计算单次已生效公司行为（除权除息）的向后连续乘数 f(d) = C_prev / P_ex_theoretical。"""
+    """计算单次已生效公司行为（除权除息）的向后连续乘数 f(d)。
+
+    优先级：
+    1) 已核实的单次除权价格因子 action.price_factor（如交易所折算口径/后复权因子步进比）；
+    2) 已核实的交易所除权参考价 action.ex_ref_price（prev_raw_close / ex_ref_price）；
+    3) 无前两项时按标准公式 (C_prev * (1 + bonus + transfer)) / (C_prev - cash_div) 计算。
+    """
     if action.action_type != "DIVIDEND_OR_SPLIT" or action.allotment_ratio > 0:
         raise UnsupportedScopeError(
             action.symbol,
             action.ex_date,
             f"v0.1 暂不支持此类公司行为（type={action.action_type}, allotment_ratio={action.allotment_ratio}）。",
         )
+    if action.price_factor is not None:
+        if action.price_factor <= 0:
+            raise DataIntegrityError(
+                action.symbol,
+                action.ex_date,
+                f"除权连续价格因子无效（price_factor={action.price_factor}）。",
+            )
+        return action.price_factor
+
     if prev_raw_close <= 0:
         raise DataIntegrityError(
             action.symbol,
             action.ex_date,
             f"除权前一日收盘价异常（prev_raw_close={prev_raw_close}），无法计算连续因子。",
         )
+
+    if action.ex_ref_price is not None:
+        if action.ex_ref_price <= 0:
+            raise DataIntegrityError(
+                action.symbol,
+                action.ex_date,
+                f"除权参考价无效（ex_ref_price={action.ex_ref_price}），无法计算连续因子。",
+            )
+        return prev_raw_close / action.ex_ref_price
+
     denom_price = prev_raw_close - action.cash_div_per_share
     share_mult = ONE + action.bonus_ratio + action.transfer_ratio
     if denom_price <= 0 or share_mult <= 0:
@@ -76,12 +102,14 @@ def build_pit_price_series(
     current_factor = ONE
     action_idx = 0
     first_date = visible_bars[0].trade_date
+    last_valid_close: Optional[Decimal] = None
 
     # 跳过早于或等于窗口首日的事件（窗口首日之前没有更早 K 线需要缩放）
     while action_idx < len(visible_actions) and visible_actions[action_idx].ex_date <= first_date:
         action_idx += 1
 
     for i, bar in enumerate(visible_bars):
+        ref_close_cursor = last_valid_close if last_valid_close is not None else bar.preclose
         if i > 0:
             prev_bar = visible_bars[i - 1]
             while (
@@ -90,16 +118,38 @@ def build_pit_price_series(
             ):
                 act = visible_actions[action_idx]
                 if act.ex_date > prev_bar.trade_date:
-                    current_factor = current_factor * compute_step_factor(prev_bar.close, act)
+                    base_close = (
+                        ref_close_cursor
+                        if (ref_close_cursor is not None and ref_close_cursor > 0)
+                        else prev_bar.close
+                    )
+                    current_factor = current_factor * compute_step_factor(base_close, act)
+                    adjusted_ref = compute_ex_ref_price(base_close, act)
+                    ref_close_cursor = adjusted_ref
+                    if last_valid_close is not None or bar.is_suspended:
+                        last_valid_close = adjusted_ref
                 action_idx += 1
 
-        cum_factors.append(current_factor)
-        continuous_closes.append(bar.close * current_factor)
+        mark_close = (
+            bar.close
+            if (not bar.is_suspended and bar.close > 0)
+            else (last_valid_close if last_valid_close is not None else bar.close)
+        )
+        if not bar.is_suspended and bar.close > 0:
+            last_valid_close = bar.close
 
-    # 将整个窗口统一乘以正标量 1 / F(as_of)，使末端价格等于 as_of 日原始收盘价
+        cum_factors.append(current_factor)
+        continuous_closes.append(mark_close * current_factor)
+
+    # 将整个窗口统一乘以正标量 1 / F(as_of)，使末端价格等于 as_of 日有效估值收盘价
     anchor_factor = cum_factors[-1]
+    last_mark_close = continuous_closes[-1] / anchor_factor
+    if not visible_bars[-1].is_suspended and visible_bars[-1].close > 0:
+        last_mark_close = visible_bars[-1].close
+    elif last_valid_close is not None:
+        last_mark_close = last_valid_close
     aligned_closes = [
-        (visible_bars[-1].close if i == len(visible_bars) - 1 else c / anchor_factor)
+        (last_mark_close if i == len(continuous_closes) - 1 else c / anchor_factor)
         for i, c in enumerate(continuous_closes)
     ]
 

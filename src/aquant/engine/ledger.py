@@ -26,6 +26,7 @@ from aquant.config import (
 )
 from aquant.engine.base import BacktestEngine
 from aquant.engine.rules import (
+    compute_ex_ref_price,
     compute_price_limits,
     evaluate_open_execution,
     resolve_sell_quantity,
@@ -74,7 +75,13 @@ class DailyLedgerEngine(BacktestEngine):
         validate_v01_security_scope(symbol, security_info=security_info)
         exchange = symbol.split(".")[1]
 
-        timeline = self._build_timeline(symbol, bars, trading_calendar)
+        timeline = self._build_timeline(
+            symbol=symbol,
+            bars=bars,
+            trading_calendar=trading_calendar,
+            start_date=config.start_date,
+            end_date=config.end_date,
+        )
         if not timeline:
             raise DataIntegrityError(symbol, None, "回测区间内无有效日线行情数据。")
 
@@ -142,24 +149,38 @@ class DailyLedgerEngine(BacktestEngine):
                 days_since_ipo = sum(1 for d in cal_dates if security_info.ipo_date <= d < today)
             validate_bar_scope(bar, security_info=security_info, trading_days_since_ipo=days_since_ipo)
 
-            # 确定前收盘价（用于涨跌停与除权参考价）
-            prev_close = prev_bar.close if prev_bar is not None else bar.preclose
+            # 确定进入今日（除权前）的有效前收盘价（停牌经历除权后沿用已换算的 last_valid_close）
+            prev_close_for_today_limits = (
+                last_valid_close if last_valid_close is not None else bar.preclose
+            )
+            ref_close_cursor = prev_close_for_today_limits
 
             # 2) 收集在今日（或上次交易日之后至今日之间）生效的公司行为（严格 <= today）
             today_actions: list[CorporateAction] = []
             while action_ptr < len(actions_sorted) and actions_sorted[action_ptr].ex_date <= today:
                 act = actions_sorted[action_ptr]
                 action_ptr += 1
-                validate_corporate_action(act, prev_close)
+                validate_corporate_action(act, ref_close_cursor)
                 today_actions.append(act)
 
-            # 更新 Point-in-Time 累积连续乘数 F(today)
-            if idx > 0 and prev_bar is not None:
-                for act in today_actions:
-                    if act.ex_date > prev_bar.trade_date:
-                        current_cum_factor = current_cum_factor * compute_step_factor(prev_bar.close, act)
+                # 更新 Point-in-Time 累积连续乘数 F(today) 与停牌期间沿用的除权后有效估值价
+                if idx > 0 and prev_bar is not None and act.ex_date > prev_bar.trade_date:
+                    if ref_close_cursor is None or ref_close_cursor <= 0:
+                        raise UnsupportedScopeError(
+                            symbol,
+                            act.ex_date,
+                            "缺少除权前有效收盘价，无法更新连续价格尺度与停牌估值。",
+                        )
+                    current_cum_factor = current_cum_factor * compute_step_factor(ref_close_cursor, act)
 
-            # 3) 开盘前处理今日除权除息权益（登记日确权 -> 除息日记应收/送转股；不提前入现金）
+                adjusted_ref = compute_ex_ref_price(ref_close_cursor, act)
+                ref_close_cursor = adjusted_ref
+                if act.ex_date < today:
+                    prev_close_for_today_limits = adjusted_ref
+                if last_valid_close is not None or bar.is_suspended:
+                    last_valid_close = adjusted_ref
+
+            # 3) 开盘前处理今日除权除息权益（登记日确权 -> 除息日记应收/送转股；不提前入现金、不伪造日期）
             for act in today_actions:
                 entitled_shares = self._resolve_entitled_shares(act, close_shares_by_date, prev_bar)
                 if entitled_shares > 0:
@@ -168,11 +189,30 @@ class DailyLedgerEngine(BacktestEngine):
                     bonus_shares = int(
                         (Decimal(entitled_shares) * bonus_ratio_total).to_integral_value(rounding=ROUND_FLOOR)
                     )
-                    eff_record_date = act.record_date or (prev_bar.trade_date if prev_bar else today)
-                    eff_pay_date = act.pay_date or act.ex_date
-                    eff_listing_date = act.share_listing_date or act.ex_date
+                    if act.record_date is None:
+                        raise DataIntegrityError(
+                            symbol,
+                            act.ex_date,
+                            "分红送转事件缺少股权登记日（record_date），无法确认权益归属，阻止正式账本运行。",
+                        )
+                    if gross_cash > ZERO and act.pay_date is None:
+                        raise DataIntegrityError(
+                            symbol,
+                            act.ex_date,
+                            "现金分红缺少派息到账日（pay_date），禁止假定除息日即到账，阻止正式账本运行。",
+                        )
+                    if bonus_shares > 0 and act.share_listing_date is None:
+                        raise DataIntegrityError(
+                            symbol,
+                            act.ex_date,
+                            "送转股缺少新增股份上市流通日（share_listing_date），禁止假定除权日即可卖，阻止正式账本运行。",
+                        )
 
-                    if gross_cash > 0 or bonus_shares > 0:
+                    eff_record_date = act.record_date
+                    eff_pay_date = act.pay_date if gross_cash > ZERO else None
+                    eff_listing_date = act.share_listing_date
+
+                    if gross_cash > ZERO or bonus_shares > 0:
                         receivable_dividend = round_money(receivable_dividend + gross_cash)
                         dividends.append(
                             DividendEventRecord(
@@ -184,20 +224,48 @@ class DailyLedgerEngine(BacktestEngine):
                                 cash_div_per_share=act.cash_div_per_share,
                                 gross_cash_amount=gross_cash,
                                 bonus_shares=bonus_shares,
-                                settled=False,
+                                settled=(gross_cash == ZERO),
+                                settled_date=None,
                             )
                         )
 
+                    # 将已确权税前股息归属到登记日持有的各批次（仅用于已平仓交易损益/胜率，不重复计入现金）
+                    if gross_cash > ZERO:
+                        entitled_lots = [lot for lot in lots if lot.acquired_date <= eff_record_date]
+                        entitled_lot_shares = sum(lot.shares for lot in entitled_lots)
+                        if entitled_lot_shares > 0:
+                            allocated_div_so_far = ZERO
+                            for i_lot, lot in enumerate(entitled_lots):
+                                if i_lot == len(entitled_lots) - 1:
+                                    lot_div = round_money(gross_cash - allocated_div_so_far)
+                                else:
+                                    lot_div = round_money(
+                                        gross_cash * Decimal(lot.shares) / Decimal(entitled_lot_shares)
+                                    )
+                                    allocated_div_so_far = round_money(allocated_div_so_far + lot_div)
+                                lot.entitled_dividend_total = round_money(
+                                    lot.entitled_dividend_total + lot_div
+                                )
+
                     if bonus_shares > 0:
-                        # 按送转比例分摊原持仓成本至新送转批次（总成本守恒，且在上市流通日前不可卖）
+                        assert eff_listing_date is not None
+                        # 按送转比例分摊原持仓成本及已归属股息至新送转批次（总成本与总股息守恒，上市流通日前不可卖）
                         scale_denom = ONE + bonus_ratio_total
                         allocated_bonus_cost = ZERO
-                        for lot in lots:
+                        allocated_bonus_div = ZERO
+                        entitled_lots = [lot for lot in lots if lot.acquired_date <= eff_record_date]
+                        for lot in entitled_lots:
                             new_lot_cost = round_money(lot.cost_basis_total / scale_denom)
                             allocated_bonus_cost = round_money(
                                 allocated_bonus_cost + (lot.cost_basis_total - new_lot_cost)
                             )
                             lot.cost_basis_total = new_lot_cost
+
+                            new_lot_div = round_money(lot.entitled_dividend_total / scale_denom)
+                            allocated_bonus_div = round_money(
+                                allocated_bonus_div + (lot.entitled_dividend_total - new_lot_div)
+                            )
+                            lot.entitled_dividend_total = new_lot_div
                         lots.append(
                             PositionLot(
                                 symbol=symbol,
@@ -207,12 +275,18 @@ class DailyLedgerEngine(BacktestEngine):
                                 raw_entry_price=ZERO,
                                 entry_cum_factor=current_cum_factor,
                                 cost_basis_total=allocated_bonus_cost,
+                                entitled_dividend_total=allocated_bonus_div,
                             )
                         )
 
             # 4) 开盘前检查已到派息日（pay_date <= today）的现金分红入账（单次结转）
             for ev in dividends:
-                if not ev.settled and ev.pay_date <= today:
+                if (
+                    not ev.settled
+                    and ev.gross_cash_amount > ZERO
+                    and ev.pay_date is not None
+                    and ev.pay_date <= today
+                ):
                     cash = round_money(cash + ev.gross_cash_amount)
                     receivable_dividend = round_money(receivable_dividend - ev.gross_cash_amount)
                     ev.settled = True
@@ -234,7 +308,7 @@ class DailyLedgerEngine(BacktestEngine):
                 limit_down, limit_up = compute_price_limits(
                     symbol=symbol,
                     trade_date=today,
-                    prev_close=prev_close,
+                    prev_close=prev_close_for_today_limits,
                     ex_action=ex_action_today,
                 )
 
@@ -293,13 +367,16 @@ class DailyLedgerEngine(BacktestEngine):
                             exchange=exchange,
                             commission_rate=config.commission_rate,
                             min_commission=config.min_commission,
+                            symbol=symbol,
                         )
                         cash = round_money(cash + amount - fee.total_fee)
 
-                        # FIFO 扣减已解锁批次并记录已平仓净盈亏
-                        closed_cost, first_entry_date = self._consume_unlocked_lots_fifo(lots, exec_qty, today)
+                        # FIFO 扣减已解锁批次并记录已平仓净盈亏（计入该批次持仓期已确权税前股息，不重复计现金）
+                        closed_cost, closed_div, first_entry_date = self._consume_unlocked_lots_fifo(
+                            lots, exec_qty, today
+                        )
                         exit_net = round_money(amount - fee.total_fee)
-                        net_pnl = round_money(exit_net - closed_cost)
+                        net_pnl = round_money(exit_net + closed_div - closed_cost)
                         net_ret = (net_pnl / closed_cost) if closed_cost > 0 else Decimal("0")
                         closed_trades.append(
                             ClosedTradeRecord(
@@ -311,6 +388,7 @@ class DailyLedgerEngine(BacktestEngine):
                                 exit_proceeds_net=exit_net,
                                 net_pnl=net_pnl,
                                 net_return=net_ret,
+                                dividend_income=closed_div,
                             )
                         )
 
@@ -395,6 +473,7 @@ class DailyLedgerEngine(BacktestEngine):
                             exchange=exchange,
                             commission_rate=config.commission_rate,
                             min_commission=config.min_commission,
+                            symbol=symbol,
                         )
                         cash = round_money(cash - amount - fee.total_fee)
 
@@ -444,8 +523,12 @@ class DailyLedgerEngine(BacktestEngine):
                             )
                         )
 
-            # 6) 收盘原始价估值与日账记录
-            mark_close = bar.close if (not bar.is_suspended and bar.close > 0) else (last_valid_close or bar.close)
+            # 6) 收盘原始价估值与日账记录（停牌日沿用已经权益换算的 last_valid_close）
+            mark_close = (
+                bar.close
+                if (not bar.is_suspended and bar.close > 0)
+                else (last_valid_close if last_valid_close is not None else bar.close)
+            )
             if not bar.is_suspended and bar.close > 0:
                 last_valid_close = bar.close
 
@@ -548,53 +631,51 @@ class DailyLedgerEngine(BacktestEngine):
         symbol: str,
         bars: Sequence[DailyBar],
         trading_calendar: Optional[Sequence[date]],
+        start_date: date,
+        end_date: date,
     ) -> list[DailyBar]:
-        """按日期升序构建交易所日历对齐的日线时间轴；缺失交易日按停牌沿用前收补位。"""
+        """按日期升序构建交易所日历核验后的日线时间轴；严禁将无证据缺口隐式补为停牌或丢弃。"""
         sorted_bars = sorted(bars, key=lambda b: b.trade_date)
         if not sorted_bars:
             return []
 
         bar_map: dict[date, DailyBar] = {}
         for b in sorted_bars:
+            b_sym = normalize_symbol(b.symbol)
+            if b_sym != symbol:
+                raise DataIntegrityError(
+                    symbol,
+                    b.trade_date,
+                    f"行情记录标的 ({b_sym}) 与回测配置标的 ({symbol}) 不一致。",
+                )
             if b.trade_date in bar_map:
                 raise DataIntegrityError(symbol, b.trade_date, "同一交易日存在重复日线记录。")
-            bar_map[b.trade_date] = b
+            if start_date <= b.trade_date <= end_date:
+                bar_map[b.trade_date] = b
 
-        if not trading_calendar:
-            return sorted_bars
+        if trading_calendar is None:
+            return [bar_map[d] for d in sorted(bar_map.keys())]
 
-        first_d = sorted_bars[0].trade_date
-        last_d = sorted_bars[-1].trade_date
-        cal_in_range = sorted(d for d in set(trading_calendar) if first_d <= d <= last_d)
-        if not cal_in_range:
-            return sorted_bars
+        expected_days = sorted(d for d in set(trading_calendar) if start_date <= d <= end_date)
+        if not expected_days:
+            raise DataIntegrityError(
+                symbol,
+                start_date,
+                f"回测区间 {start_date.isoformat()}..{end_date.isoformat()} 内交易日历为空。",
+            )
 
-        timeline: list[DailyBar] = []
-        last_close: Optional[Decimal] = None
-        for d in cal_in_range:
-            if d in bar_map:
-                b = bar_map[d]
-                timeline.append(b)
-                if not b.is_suspended and b.close > 0:
-                    last_close = b.close
-            elif last_close is not None:
-                timeline.append(
-                    DailyBar(
-                        symbol=symbol,
-                        trade_date=d,
-                        open=last_close,
-                        high=last_close,
-                        low=last_close,
-                        close=last_close,
-                        preclose=last_close,
-                        volume=0,
-                        amount=ZERO,
-                        is_suspended=True,
-                        is_st=False,
-                        source="calendar_halt_fill",
-                    )
-                )
-        return timeline
+        missing_days = sorted(set(expected_days) - set(bar_map.keys()))
+        if missing_days:
+            preview = ", ".join(d.isoformat() for d in missing_days[:5])
+            more = f" 等共 {len(missing_days)} 天" if len(missing_days) > 5 else f"（共 {len(missing_days)} 天）"
+            raise DataIntegrityError(
+                symbol,
+                missing_days[0],
+                f"回测区间 {start_date.isoformat()}..{end_date.isoformat()} 缺失已知开市日行情"
+                f"（无独立停牌证据，禁止隐式补位或跳过）: {preview}{more}。",
+            )
+
+        return [bar_map[d] for d in expected_days]
 
     @staticmethod
     def _resolve_entitled_shares(
@@ -636,6 +717,7 @@ class DailyLedgerEngine(BacktestEngine):
                 exchange=exchange,
                 commission_rate=config.commission_rate,
                 min_commission=config.min_commission,
+                symbol=config.symbol,
             )
             if amt + fee.total_fee <= available_cash:
                 return qty, None
@@ -652,6 +734,7 @@ class DailyLedgerEngine(BacktestEngine):
                 exchange=exchange,
                 commission_rate=config.commission_rate,
                 min_commission=config.min_commission,
+                symbol=config.symbol,
             )
             if shrunk < MAINBOARD_LOT_SIZE:
                 return 0, ("INSUFFICIENT_CASH", f"可用现金 {available_cash:.2f} 不足买入 100 股一手及费用。")
@@ -672,6 +755,7 @@ class DailyLedgerEngine(BacktestEngine):
             exchange=exchange,
             commission_rate=config.commission_rate,
             min_commission=config.min_commission,
+            symbol=config.symbol,
         )
         if qty < MAINBOARD_LOT_SIZE:
             return 0, (
@@ -685,9 +769,10 @@ class DailyLedgerEngine(BacktestEngine):
         lots: list[PositionLot],
         qty_to_sell: int,
         today: date,
-    ) -> tuple[Decimal, Optional[date]]:
+    ) -> tuple[Decimal, Decimal, Optional[date]]:
         remaining = qty_to_sell
         allocated_cost = ZERO
+        allocated_div = ZERO
         first_entry: Optional[date] = None
         new_lots: list[PositionLot] = []
 
@@ -699,15 +784,19 @@ class DailyLedgerEngine(BacktestEngine):
                 first_entry = lot.acquired_date
             if lot.shares <= remaining:
                 allocated_cost = round_money(allocated_cost + lot.cost_basis_total)
+                allocated_div = round_money(allocated_div + lot.entitled_dividend_total)
                 remaining -= lot.shares
             else:
                 ratio = Decimal(remaining) / Decimal(lot.shares)
                 part_cost = round_money(lot.cost_basis_total * ratio)
+                part_div = round_money(lot.entitled_dividend_total * ratio)
                 allocated_cost = round_money(allocated_cost + part_cost)
+                allocated_div = round_money(allocated_div + part_div)
                 lot.shares -= remaining
                 lot.cost_basis_total = round_money(lot.cost_basis_total - part_cost)
+                lot.entitled_dividend_total = round_money(lot.entitled_dividend_total - part_div)
                 remaining = 0
                 new_lots.append(lot)
 
         lots[:] = new_lots
-        return allocated_cost, first_entry
+        return allocated_cost, allocated_div, first_entry

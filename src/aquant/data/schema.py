@@ -16,7 +16,10 @@ DDL_STATEMENTS = (
         fallback_used BOOLEAN NOT NULL,
         degraded_notes VARCHAR NOT NULL,
         created_at VARCHAR NOT NULL,
-        status VARCHAR NOT NULL
+        status VARCHAR NOT NULL,
+        has_independent_calendar BOOLEAN NOT NULL DEFAULT TRUE,
+        has_corp_actions BOOLEAN NOT NULL DEFAULT TRUE,
+        has_security_status BOOLEAN NOT NULL DEFAULT TRUE
     )
     """,
     """
@@ -72,6 +75,7 @@ DDL_STATEMENTS = (
         allotment_ratio DECIMAL(18, 6) NOT NULL,
         allotment_price DECIMAL(18, 6) NOT NULL,
         ex_ref_price DECIMAL(18, 4),
+        price_factor DECIMAL(18, 8),
         action_type VARCHAR NOT NULL,
         source VARCHAR NOT NULL,
         PRIMARY KEY (snapshot_id, symbol, ex_date, action_type)
@@ -79,8 +83,17 @@ DDL_STATEMENTS = (
     """,
 )
 
+MIGRATION_STATEMENTS = (
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_independent_calendar BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_corp_actions BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_security_status BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE corp_actions ADD COLUMN IF NOT EXISTS price_factor DECIMAL(18, 8)",
+)
+
 
 def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
-    """幂等初始化 DuckDB 数据库表结构。"""
+    """幂等初始化并平滑升级 DuckDB 数据库表结构。"""
     for stmt in DDL_STATEMENTS:
+        conn.execute(stmt)
+    for stmt in MIGRATION_STATEMENTS:
         conn.execute(stmt)

@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-from aquant.config import calculate_fees
+import pytest
+
+from aquant.config import UnsupportedScopeError, calculate_fees
 from aquant.engine.ledger import DailyLedgerEngine
 from aquant.models import (
     BacktestConfig,
@@ -157,16 +159,48 @@ def test_cross_2023_08_28_stamp_tax_switch_exact_ledger() -> None:
 
 
 def test_transfer_fee_2022_04_29_switch_and_min_commission() -> None:
-    """核对 2022-04-29 沪深过户费统一调整前后及最低 5 元佣金。"""
+    """核对 2015-08-01~2022-04-28 沪深双向 0.002%、2022-04-29 起 0.001% 过户费、最低 5 元佣金及更早历史拦截。"""
     amt = Decimal("10000.00")
 
-    sh_before = calculate_fees(amt, Side.BUY, date(2022, 4, 28), "SH")
-    sh_after = calculate_fees(amt, Side.BUY, date(2022, 4, 29), "SH")
-    sz_before = calculate_fees(amt, Side.BUY, date(2022, 4, 28), "SZ")
-    sz_after = calculate_fees(amt, Side.BUY, date(2022, 4, 29), "SZ")
+    for side in (Side.BUY, Side.SELL):
+        sh_before = calculate_fees(amt, side, date(2022, 4, 28), "SH")
+        sh_after = calculate_fees(amt, side, date(2022, 4, 29), "SH")
+        sz_before = calculate_fees(amt, side, date(2022, 4, 28), "SZ")
+        sz_after = calculate_fees(amt, side, date(2022, 4, 29), "SZ")
+        sz_floor = calculate_fees(amt, side, date(2015, 8, 1), "SZ")
 
-    assert sh_before.commission == Decimal("5.00")
-    assert sh_before.transfer_fee == Decimal("0.20")  # 0.002%
-    assert sh_after.transfer_fee == Decimal("0.10")  # 0.001%
-    assert sz_before.transfer_fee == Decimal("0.00")
-    assert sz_after.transfer_fee == Decimal("0.10")  # 0.001%
+        assert sh_before.commission == Decimal("5.00")
+        assert sh_before.transfer_fee == Decimal("0.20")  # 0.002%
+        assert sh_after.transfer_fee == Decimal("0.10")  # 0.001%
+        assert sz_before.transfer_fee == Decimal("0.20")  # 2022-04-28 深市双向 0.002% = 0.20 元
+        assert sz_after.transfer_fee == Decimal("0.10")  # 2022-04-29 深市双向 0.001% = 0.10 元
+        assert sz_floor.transfer_fee == Decimal("0.20")  # 2015-08-01 生效边界
+
+    # 早于 2015-08-01 的未核实历史费率区间必须明确报出覆盖边界
+    with pytest.raises(UnsupportedScopeError) as exc_fee:
+        calculate_fees(amt, Side.BUY, date(2015, 7, 31), "SZ", symbol="000651.SZ")
+    assert "2015-07-31" in str(exc_fee.value)
+    assert "2015-08-01" in str(exc_fee.value)
+
+    # 引擎层运行 2015-08-01 之前的交易日也必须明确拦截
+    sec_sz = SecurityInfo(
+        symbol="000651.SZ",
+        name="格力电器",
+        exchange="SZ",
+        security_type="STOCK",
+        board="MAINBOARD",
+        ipo_date=date(1996, 11, 18),
+    )
+    cfg_old = BacktestConfig(
+        symbol="000651.SZ",
+        start_date=date(2015, 7, 31),
+        end_date=date(2015, 7, 31),
+    )
+    with pytest.raises(UnsupportedScopeError) as exc_eng:
+        DailyLedgerEngine().run(
+            cfg_old,
+            ScriptedStrategy({}),
+            [_make_bar("000651.SZ", date(2015, 7, 31), "10.00")],
+            security_info=sec_sz,
+        )
+    assert "000651.SZ" in str(exc_eng.value) and "2015-07-31" in str(exc_eng.value)

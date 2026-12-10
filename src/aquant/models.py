@@ -54,6 +54,7 @@ class CorporateAction:
     allotment_ratio: Decimal = Decimal("0")
     allotment_price: Decimal = Decimal("0")
     ex_ref_price: Optional[Decimal] = None
+    price_factor: Optional[Decimal] = None
     action_type: str = "DIVIDEND_OR_SPLIT"
     source: str = "baostock"
 
@@ -112,6 +113,7 @@ class ClosedTradeRecord:
     exit_proceeds_net: Decimal
     net_pnl: Decimal
     net_return: Decimal
+    dividend_income: Decimal = Decimal("0.00")
 
 
 @dataclass(frozen=True)
@@ -130,7 +132,7 @@ class DividendEventRecord:
     symbol: str
     record_date: date
     ex_date: date
-    pay_date: date
+    pay_date: Optional[date]
     shares_entitled: int
     cash_div_per_share: Decimal
     gross_cash_amount: Decimal
@@ -161,6 +163,7 @@ class PositionLot:
     raw_entry_price: Decimal
     entry_cum_factor: Decimal
     cost_basis_total: Decimal
+    entitled_dividend_total: Decimal = Decimal("0.00")
 
 
 @dataclass(frozen=True)

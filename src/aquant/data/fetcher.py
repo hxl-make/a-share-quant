@@ -1,4 +1,4 @@
-"""统一数据采集与降级编排：BaoStock 主源 -> 腾讯原始日线备用 / 本地离线快照。"""
+"""统一数据采集与降级编排：BaoStock 主源 -> 腾讯原始日线备用（仅限诊断快照或已核验缺口）/ 本地离线快照。"""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ from datetime import date
 from typing import Optional
 
 from aquant.config import (
+    DataIntegrityError,
+    UnsupportedScopeError,
     classify_symbol_prefix,
     normalize_symbol,
     validate_v01_security_scope,
 )
 from aquant.data.baostock_src import fetch_from_baostock
-from aquant.data.store import DataStore, SnapshotBundle
+from aquant.data.store import DataStore, SnapshotBundle, validate_snapshot_for_backtest
 from aquant.data.tencent_src import fetch_raw_bars_from_tencent
 from aquant.models import SecurityInfo
 
@@ -23,8 +25,14 @@ def fetch_and_freeze_snapshot(
     end_date: date,
     allow_tencent_fallback: bool = True,
 ) -> SnapshotBundle:
-    """联网拉取并冻结新快照（BaoStock 主源；失败时仅在允许降级时尝试腾讯价格备用）。"""
+    """联网拉取并冻结新快照（BaoStock 主源；失败时仅在允许降级时保存 DEGRADED 价量备用快照）。
+
+    注意：腾讯公开历史日线仅含原始价量，不含公司行为、每日 ST/停牌状态与独立交易所日历，
+    写入后状态强制为 DEGRADED，禁止直接用于 demo / backtest 正式盈亏报告。
+    """
     sym = normalize_symbol(symbol)
+    if start_date > end_date:
+        raise ValueError(f"开始日期 ({start_date}) 不能晚于结束日期 ({end_date})。")
     validate_v01_security_scope(sym)
 
     try:
@@ -41,13 +49,18 @@ def fetch_and_freeze_snapshot(
             primary_source="baostock",
             fallback_used=False,
             degraded_notes=bs_res.warnings,
+            has_independent_calendar=True,
+            has_corp_actions=True,
+            has_security_status=True,
         )
         return store.load_snapshot(meta.snapshot_id)
+    except UnsupportedScopeError:
+        raise
     except Exception as primary_err:
         if not allow_tencent_fallback:
             raise
 
-        # 备用降级：仅补原始日线价格，明确标记缺少公司行为/ST/完整交易日历
+        # 备用降级：仅补原始日线价量，明确标记缺少公司行为/ST与停牌状态/独立交易所日历
         tx_bars = fetch_raw_bars_from_tencent(sym, start_date, end_date)
         ex, board = classify_symbol_prefix(sym)
         fallback_sec = SecurityInfo(
@@ -58,20 +71,23 @@ def fetch_and_freeze_snapshot(
             board=board,
         )
         notes = (
-            f"主源 BaoStock 不可用（{primary_err}），已降级使用腾讯公开历史日线补充原始价量。",
-            "降级快照不含公司行为、ST 状态与独立交易所日历；若区间内存在除权除息或停牌，请恢复 BaoStock 后重拉正式快照。",
+            f"主源 BaoStock 不可用（{primary_err}），已降级保存腾讯公开历史日线（仅含原始价量）。",
+            "降级快照不含公司行为、ST/停牌状态与独立交易所日历，状态为 DEGRADED，禁止用于正式回测盈亏报告。",
         )
         meta = store.write_snapshot(
             symbol=sym,
             start_date=start_date,
             end_date=end_date,
             bars=tx_bars,
-            trading_calendar=[b.trade_date for b in tx_bars],
+            trading_calendar=[],
             corp_actions=[],
             security_info=fallback_sec,
             primary_source="tencent_fallback",
             fallback_used=True,
             degraded_notes=notes,
+            has_independent_calendar=False,
+            has_corp_actions=False,
+            has_security_status=False,
         )
         return store.load_snapshot(meta.snapshot_id)
 
@@ -84,37 +100,85 @@ def load_or_fetch_snapshot(
     snapshot_id: Optional[str] = None,
     offline: bool = False,
     refresh: bool = False,
+    require_valid: bool = True,
 ) -> SnapshotBundle:
-    """按离线优先 / 指定快照 / 按需联网拉取策略加载冻结快照。"""
+    """按指定快照 / 离线优先 / 按需联网拉取策略加载冻结快照，并核对标的与日期覆盖。"""
     sym = normalize_symbol(symbol)
+    if start_date > end_date:
+        raise ValueError(f"开始日期 ({start_date}) 不能晚于结束日期 ({end_date})。")
     validate_v01_security_scope(sym)
 
     if snapshot_id:
-        return store.load_snapshot(snapshot_id)
+        bundle = store.load_snapshot(snapshot_id)
+        if require_valid:
+            validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
+        else:
+            meta = bundle.metadata
+            if normalize_symbol(meta.symbol) != sym:
+                raise DataIntegrityError(
+                    sym,
+                    None,
+                    f"快照 {meta.snapshot_id} 的标的为 {meta.symbol}，与请求的 {sym} 不匹配。",
+                )
+            if meta.start_date > start_date or meta.end_date < end_date:
+                raise DataIntegrityError(
+                    sym,
+                    start_date if meta.start_date > start_date else end_date,
+                    f"快照 {meta.snapshot_id} 覆盖区间为 {meta.start_date}..{meta.end_date}，"
+                    f"未覆盖请求的 {start_date}..{end_date}。",
+                )
+        return bundle
 
-    cached = store.find_latest_snapshot(sym, start_date=start_date, end_date=end_date)
+    cached_valid = store.find_latest_snapshot(
+        sym, start_date=start_date, end_date=end_date, require_valid=True
+    )
+    cached_any = (
+        cached_valid
+        if cached_valid is not None
+        else store.find_latest_snapshot(sym, start_date=start_date, end_date=end_date, prefer_valid=True)
+    )
+
     if offline:
-        if cached is None:
+        if cached_any is None:
             raise FileNotFoundError(
                 f"离线模式找不到覆盖 {sym} ({start_date}..{end_date}) 的本地快照，"
                 f"请先联网执行 fetch 或 demo（数据库: {store.db_path}）。"
             )
-        return store.load_snapshot(cached.snapshot_id)
+        bundle = store.load_snapshot(cached_any.snapshot_id)
+        if require_valid:
+            validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
+        return bundle
 
-    if cached is not None and not refresh and cached.status == "VALID":
-        return store.load_snapshot(cached.snapshot_id)
+    if cached_valid is not None and not refresh:
+        bundle = store.load_snapshot(cached_valid.snapshot_id)
+        if require_valid:
+            validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
+        return bundle
 
-    # 若本地已有覆盖区间的 VALID 快照，刷新失败时优先保留已有完整快照而不降级为仅价量源
-    allow_fallback = cached is None or cached.status != "VALID"
+    # 正式回测（require_valid=True）下，主源失败时优先停留在本地已有覆盖区间的 VALID 完整快照；
+    # 若本地无完整快照，绝不回退到仅含价量的腾讯源生成正式盈亏报告。
     try:
-        return fetch_and_freeze_snapshot(
+        bundle = fetch_and_freeze_snapshot(
             store,
             sym,
             start_date,
             end_date,
-            allow_tencent_fallback=allow_fallback,
+            allow_tencent_fallback=not require_valid,
         )
-    except Exception:
-        if cached is not None:
-            return store.load_snapshot(cached.snapshot_id)
+        if require_valid:
+            validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
+        return bundle
+    except Exception as fetch_err:
+        if cached_valid is not None:
+            bundle = store.load_snapshot(cached_valid.snapshot_id)
+            if require_valid:
+                validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
+            return bundle
+        if require_valid:
+            raise DataIntegrityError(
+                sym,
+                None,
+                f"主源 BaoStock 获取完整快照失败（{fetch_err}），且本地无覆盖 {start_date}..{end_date} 的 VALID 完整快照；"
+                "为防止遗漏分红/除权、ST/停牌状态或交易日历导致错误盈亏，已拒绝仅凭价量备用源继续正式回测。",
+            ) from fetch_err
         raise

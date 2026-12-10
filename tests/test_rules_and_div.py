@@ -7,9 +7,15 @@ from decimal import Decimal
 
 import pytest
 
-from aquant.config import UnsupportedScopeError
+from aquant.config import DataIntegrityError, UnsupportedScopeError
 from aquant.engine.ledger import DailyLedgerEngine
-from aquant.engine.rules import compute_price_limits, evaluate_open_execution
+from aquant.engine.rules import (
+    compute_ex_ref_price,
+    compute_price_limits,
+    evaluate_open_execution,
+    resolve_sell_quantity,
+)
+from aquant.factors.adjust import build_pit_price_series, compute_step_factor
 from aquant.models import (
     BacktestConfig,
     CorporateAction,
@@ -335,3 +341,317 @@ def test_v01_scope_guards_reject_unsupported_boards_st_ipo_and_actions() -> None
     with pytest.raises(UnsupportedScopeError) as exc_ref:
         engine.run(cfg_ok, noop, [no_preclose_bar], corp_actions=[div_day0], security_info=_sec())
     assert "2024-01-02" in str(exc_ref.value)
+
+
+def test_open_execution_uses_open_status_not_eod_volume() -> None:
+    """PR #3 [3] 回归：开盘撮合严格仅用开盘可见的 is_suspended 状态，不以收盘后全天成交量为 0 反推停牌。"""
+    limit_down, limit_up = compute_price_limits("600000.SH", date(2024, 3, 12), prev_close=Decimal("10.00"))
+    bar_zero_vol_active = _bar(date(2024, 3, 12), "10.00", "10.00", "10.00", volume=0, is_suspended=False)
+    fill, err = evaluate_open_execution(bar_zero_vol_active, Side.BUY, limit_down, limit_up, slippage_ticks=1)
+    assert err is None
+    assert fill == Decimal("10.01")
+
+
+def test_gree_2024_08_28_separate_ex_ref_price_factor_and_holder_dividend() -> None:
+    """PR #3 [4] 回归：格力电器 2024-08-28 持有人实收 2.38 元与交易所折算 2.333738 元参考价 39.44 / 涨停 43.38 分离。"""
+    symbol = "000651.SZ"
+    sec = _sec(symbol, "格力电器", ipo_date=date(1996, 11, 18))
+    prev_close = Decimal("41.77")
+    exchange_factor = prev_close / (prev_close - Decimal("2.333738"))
+
+    action = CorporateAction(
+        symbol=symbol,
+        record_date=date(2024, 8, 27),
+        ex_date=date(2024, 8, 28),
+        pay_date=date(2024, 8, 28),
+        cash_div_per_share=Decimal("2.38"),
+        ex_ref_price=Decimal("39.44"),
+        price_factor=exchange_factor,
+    )
+
+    # 1) 撮合参考价与涨跌停必须按交易所核实口径：39.44 -> 涨停 43.38 / 跌停 35.50（而非 39.39 -> 43.33）
+    assert compute_ex_ref_price(prev_close, action) == Decimal("39.44")
+    limit_down, limit_up = compute_price_limits(symbol, date(2024, 8, 28), prev_close, ex_action=action)
+    assert limit_up == Decimal("43.38")
+    assert limit_down == Decimal("35.50")
+
+    # 2) 信号连续价步进因子必须使用交易所口径（~1.05918），而非持有人实收口径（41.77/39.39 ~ 1.06042）
+    step_f = compute_step_factor(prev_close, action)
+    assert step_f == exchange_factor
+    wrong_holder_factor = prev_close / (prev_close - Decimal("2.38"))
+    assert abs(step_f - wrong_holder_factor) > Decimal("0.001")
+
+    # 仅传 ex_ref_price=39.44（无 price_factor）时，信号尺度同样使用 41.77 / 39.44 而非 41.77 / 39.39
+    action_ref_only = CorporateAction(
+        symbol=symbol,
+        record_date=date(2024, 8, 27),
+        ex_date=date(2024, 8, 28),
+        pay_date=date(2024, 8, 28),
+        cash_div_per_share=Decimal("2.38"),
+        ex_ref_price=Decimal("39.44"),
+    )
+    assert compute_step_factor(prev_close, action_ref_only) == prev_close / Decimal("39.44")
+
+    # 3) 账本中：2024-08-27 持 1,000 股 -> 08-28 实收税前分红仍按持有人 2.38 元 = 2,380.00 元，
+    #    且 08-28 开盘 43.35（高于错误的 43.33、低于正确的 43.38）可正常买入成交，开盘 43.38 才封板拒单
+    bars = [
+        _bar(date(2024, 8, 26), "41.77", "41.77", "41.77", symbol=symbol),
+        _bar(date(2024, 8, 27), "41.77", "41.77", "41.77", symbol=symbol),
+        _bar(date(2024, 8, 28), "43.35", "39.44", "39.44", symbol=symbol, high_p="43.35", low_p="39.44"),
+    ]
+    strat = ScriptedStrategy(
+        {
+            date(2024, 8, 26): [
+                OrderIntent(symbol=symbol, side=Side.BUY, signal_date=date(2024, 8, 26), quantity=1000, allow_shrink_to_cash=False)
+            ],
+            date(2024, 8, 27): [
+                OrderIntent(symbol=symbol, side=Side.BUY, signal_date=date(2024, 8, 27), quantity=100, allow_shrink_to_cash=False)
+            ],
+        }
+    )
+    cfg = BacktestConfig(
+        symbol=symbol,
+        start_date=date(2024, 8, 26),
+        end_date=date(2024, 8, 28),
+        initial_cash=Decimal("60000.00"),
+        slippage_ticks=1,
+    )
+    res = DailyLedgerEngine().run(cfg, strat, bars, corp_actions=[action], security_info=sec)
+    assert len(res.dividends) == 1
+    assert res.dividends[0].gross_cash_amount == Decimal("2380.00")
+    assert len(res.trades) == 2
+    assert res.trades[1].trade_date == date(2024, 8, 28)
+    assert res.trades[1].fill_price == Decimal("43.36")
+
+
+def test_suspended_stock_split_adjusts_valuation_without_fake_drawdown() -> None:
+    """PR #3 [5] 回归：停牌日 10 送 10 除权参考价 5 元，估值同步换算，净值保持 19,994.90 且零虚假回撤。"""
+    symbol = "600000.SH"
+    bars = [
+        _bar(date(2024, 5, 6), "10.00", "10.00", "10.00"),
+        _bar(date(2024, 5, 7), "10.00", "10.00", "10.00"),  # 买入 1,000 股 @ 10.00，费 5.10，净值 19,994.90
+        _bar(date(2024, 5, 8), "10.00", "10.00", "10.00", is_suspended=True),  # 停牌 + 10 送 10（旧价滞留 10.00）
+        _bar(date(2024, 5, 9), "10.00", "10.00", "10.00", is_suspended=True),  # 后续停牌日仍沿用除权后 5.00
+        _bar(date(2024, 5, 10), "5.00", "5.00", "5.00"),  # 复牌 5.00，可正常按 [4.50, 5.50] 撮合
+    ]
+    action = CorporateAction(
+        symbol=symbol,
+        record_date=date(2024, 5, 7),
+        ex_date=date(2024, 5, 8),
+        share_listing_date=date(2024, 5, 10),
+        bonus_ratio=Decimal("1.0"),
+        ex_ref_price=Decimal("5.00"),
+    )
+    strat = ScriptedStrategy(
+        {
+            date(2024, 5, 6): [
+                OrderIntent(symbol=symbol, side=Side.BUY, signal_date=date(2024, 5, 6), quantity=1000, allow_shrink_to_cash=False)
+            ],
+            # 复牌日尝试在 5.00 卖出验证复牌日涨跌停参考价为 5.00（而非停牌旧价 10.00 导致跌停拒单）
+            date(2024, 5, 9): [
+                OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 5, 9), quantity=1000)
+            ],
+        }
+    )
+    cfg = BacktestConfig(
+        symbol=symbol,
+        start_date=date(2024, 5, 6),
+        end_date=date(2024, 5, 10),
+        initial_cash=Decimal("20000.00"),
+        slippage_ticks=0,
+    )
+    res = DailyLedgerEngine().run(cfg, strat, bars, corp_actions=[action], security_info=_sec(symbol))
+    eq_by_date = {e.trade_date: e for e in res.daily_equity}
+
+    assert eq_by_date[date(2024, 5, 7)].equity == Decimal("19994.90")
+    assert eq_by_date[date(2024, 5, 8)].shares_total == 2000
+    assert eq_by_date[date(2024, 5, 8)].close_price == Decimal("5.00")
+    assert eq_by_date[date(2024, 5, 8)].market_value == Decimal("10000.00")
+    assert eq_by_date[date(2024, 5, 8)].equity == Decimal("19994.90")
+    assert eq_by_date[date(2024, 5, 9)].close_price == Decimal("5.00")
+    assert eq_by_date[date(2024, 5, 9)].equity == Decimal("19994.90")
+    # 复牌日 5.00 卖出成功（若错误用 10.00 算跌停 9.00 则会被误拒）
+    assert any(t.trade_date == date(2024, 5, 10) and t.side == Side.SELL and t.quantity == 1000 for t in res.trades)
+    # 停牌送股期间不得产生 33% 虚假回撤（唯一微小变动仅为复牌日卖出交易费）
+    assert res.metrics["max_drawdown"] < 0.001
+
+    # 连续价格序列在停牌送股日也保持平稳
+    cont, aligned, _ = build_pit_price_series(bars, [action], as_of=date(2024, 5, 10))
+    assert all(c == Decimal("10.00") for c in cont)
+    assert all(a == Decimal("5.00") for a in aligned)
+
+
+def test_missing_pay_date_or_listing_date_blocks_formal_ledger() -> None:
+    """PR #3 [8] 回归：缺失派息到账日（已知登记日）或送转上市日时，禁止回填除息日，必须阻止正式账本。"""
+    symbol = "600000.SH"
+    bars = [
+        _bar(date(2024, 7, 16), "8.50", "8.50", "8.50"),
+        _bar(date(2024, 7, 17), "8.50", "8.50", "8.50"),
+        _bar(date(2024, 7, 18), "8.18", "8.18", "8.50"),
+    ]
+    cfg = BacktestConfig(symbol=symbol, start_date=date(2024, 7, 16), end_date=date(2024, 7, 18))
+
+    # 已知登记日、缺失派息日的现金分红 -> 必须抛出 DataIntegrityError
+    missing_pay = CorporateAction(
+        symbol=symbol,
+        record_date=date(2024, 7, 17),
+        ex_date=date(2024, 7, 18),
+        pay_date=None,
+        cash_div_per_share=Decimal("0.321"),
+    )
+    with pytest.raises(DataIntegrityError) as exc_pay:
+        DailyLedgerEngine().run(cfg, ScriptedStrategy({}), bars, corp_actions=[missing_pay], security_info=_sec(symbol))
+    assert "pay_date" in str(exc_pay.value)
+
+    # 已知登记日、缺失新增股份上市日的送转股 -> 必须抛出 DataIntegrityError
+    missing_list = CorporateAction(
+        symbol=symbol,
+        record_date=date(2024, 7, 17),
+        ex_date=date(2024, 7, 18),
+        share_listing_date=None,
+        bonus_ratio=Decimal("0.5"),
+    )
+    with pytest.raises(DataIntegrityError) as exc_list:
+        DailyLedgerEngine().run(cfg, ScriptedStrategy({}), bars, corp_actions=[missing_list], security_info=_sec(symbol))
+    assert "share_listing_date" in str(exc_list.value)
+
+
+def test_closed_trade_win_rate_includes_entitled_dividends_including_unsettled_and_partial() -> None:
+    """PR #3 [9] 回归：已平仓交易损益与胜率计入持仓期已确权股息（含未到账与部分平仓），账户现金不重复入账。"""
+    symbol = "600000.SH"
+
+    # 场景 A：10 元买 1,000 股，除息日确权 500 元税前股息（派息日在卖出后），除息日 9.80 元一次性全卖
+    bars_a = [
+        _bar(date(2024, 7, 16), "10.00", "10.00", "10.00"),
+        _bar(date(2024, 7, 17), "10.00", "10.00", "10.00"),  # 买 1,000 @ 10.00，费 5.10，成本 10,005.10
+        _bar(date(2024, 7, 18), "9.80", "9.80", "9.50"),     # 除息 0.50（应收 500 未到账），开盘卖 1,000 @ 9.80
+        _bar(date(2024, 7, 22), "9.80", "9.80", "9.80"),     # 派息 500.00 到账
+    ]
+    action_a = CorporateAction(
+        symbol=symbol,
+        record_date=date(2024, 7, 17),
+        ex_date=date(2024, 7, 18),
+        pay_date=date(2024, 7, 22),
+        cash_div_per_share=Decimal("0.50"),
+    )
+    strat_a = ScriptedStrategy(
+        {
+            date(2024, 7, 16): [OrderIntent(symbol=symbol, side=Side.BUY, signal_date=date(2024, 7, 16), quantity=1000)],
+            date(2024, 7, 17): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 7, 17), quantity=1000)],
+        }
+    )
+    cfg_a = BacktestConfig(
+        symbol=symbol,
+        start_date=date(2024, 7, 16),
+        end_date=date(2024, 7, 22),
+        initial_cash=Decimal("20000.00"),
+        slippage_ticks=0,
+    )
+    res_a = DailyLedgerEngine().run(cfg_a, strat_a, bars_a, corp_actions=[action_a], security_info=_sec(symbol))
+
+    # 账户实际盈利：-10,005.10 + 9,790.00 + 500.00 = +284.90 元（现金只入账一次 500.00）
+    assert res_a.final_equity == Decimal("20284.90")
+    assert res_a.final_cash == Decimal("20284.90")
+    assert res_a.final_receivable_dividend == Decimal("0.00")
+    assert len(res_a.closed_trades) == 1
+    ct = res_a.closed_trades[0]
+    assert ct.dividend_income == Decimal("500.00")
+    assert ct.net_pnl == Decimal("284.90")
+    assert res_a.metrics["win_rate"] == 1.0
+    assert res_a.metrics["closed_trade_wins"] == 1
+
+    # 确认卖出当日（07-18，尚未派息）现金未提前入账，但应收为 500.00
+    eq_a = {e.trade_date: e for e in res_a.daily_equity}
+    assert eq_a[date(2024, 7, 18)].cash == Decimal("19784.90")
+    assert eq_a[date(2024, 7, 18)].receivable_dividend == Decimal("500.00")
+
+    # 场景 B：部分平仓（除息日未到账先卖 400 股，派息日后再卖 600 股）
+    bars_b = [
+        _bar(date(2024, 7, 16), "10.00", "10.00", "10.00"),
+        _bar(date(2024, 7, 17), "10.00", "10.00", "10.00"),
+        _bar(date(2024, 7, 18), "9.80", "9.80", "9.50"),  # 卖 400 股（分配 200 元股息）
+        _bar(date(2024, 7, 22), "9.80", "9.80", "9.80"),  # 派息到账 + 卖余下 600 股（分配 300 元股息）
+    ]
+    strat_b = ScriptedStrategy(
+        {
+            date(2024, 7, 16): [OrderIntent(symbol=symbol, side=Side.BUY, signal_date=date(2024, 7, 16), quantity=1000)],
+            date(2024, 7, 17): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 7, 17), quantity=400)],
+            date(2024, 7, 18): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 7, 18), quantity=600)],
+        }
+    )
+    res_b = DailyLedgerEngine().run(cfg_a, strat_b, bars_b, corp_actions=[action_a], security_info=_sec(symbol))
+    assert len(res_b.closed_trades) == 2
+    assert res_b.closed_trades[0].dividend_income == Decimal("200.00")
+    assert res_b.closed_trades[1].dividend_income == Decimal("300.00")
+    assert all(t.net_pnl > Decimal("0") for t in res_b.closed_trades)
+    assert res_b.metrics["win_rate"] == 1.0
+    # 两笔已平仓净盈亏之和必须严格等于账户期末净值增量（绝无重复入账）
+    assert sum(t.net_pnl for t in res_b.closed_trades) == res_b.final_equity - cfg_a.initial_cash
+
+
+def test_odd_lot_tail_299_shares_allows_99_and_199_rejects_split_198_101() -> None:
+    """PR #3 [10] 回归：299 股可卖时允许 99 / 199 / 100 / 200 / 299，拒绝拆分零股为 198+101。"""
+    # 1) 规则函数对照
+    for ok_qty in (99, 199, 100, 200, 299):
+        qty, err = resolve_sell_quantity(ok_qty, sell_all=False, sellable_shares=299)
+        assert err is None and qty == ok_qty
+
+    for bad_qty in (198, 101, 50, 150, 250):
+        qty, err = resolve_sell_quantity(bad_qty, sell_all=False, sellable_shares=299)
+        assert qty == 0 and err is not None and err[0] == "INVALID_SELL_LOT_SIZE"
+
+    # 2) 账本端到端对照（通过 100 股持仓送转得 299 股：1000 股 10 送 1.99 -> 2990? 用 100 股送 1.99 -> 299 股）
+    symbol = "600000.SH"
+    bars = [
+        _bar(date(2024, 6, 3), "10.00", "10.00", "10.00"),
+        _bar(date(2024, 6, 4), "10.00", "10.00", "10.00"),  # 买 100 股
+        _bar(date(2024, 6, 5), "3.34", "3.34", "10.00"),    # 10 送 19.9（bonus_ratio=1.99 -> +199 股，合计 299 股）
+        _bar(date(2024, 6, 6), "3.34", "3.34", "3.34"),     # 尝试卖 198（拆零股）-> 拒单；同日后一单不发，次日试 101
+        _bar(date(2024, 6, 7), "3.34", "3.34", "3.34"),     # 尝试卖 101 -> 拒单
+        _bar(date(2024, 6, 11), "3.34", "3.34", "3.34"),    # 卖 199（带走完整 99 零股尾数，留 100 股）-> 成交
+        _bar(date(2024, 6, 12), "3.34", "3.34", "3.34"),    # 卖余下 100 股 -> 成交清仓
+    ]
+    action = CorporateAction(
+        symbol=symbol,
+        record_date=date(2024, 6, 4),
+        ex_date=date(2024, 6, 5),
+        share_listing_date=date(2024, 6, 5),
+        bonus_ratio=Decimal("1.99"),
+    )
+    strat = ScriptedStrategy(
+        {
+            date(2024, 6, 3): [OrderIntent(symbol=symbol, side=Side.BUY, signal_date=date(2024, 6, 3), quantity=100)],
+            date(2024, 6, 5): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 6, 5), quantity=198)],
+            date(2024, 6, 6): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 6, 6), quantity=101)],
+            date(2024, 6, 7): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 6, 7), quantity=199)],
+            date(2024, 6, 11): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 6, 11), quantity=100)],
+        }
+    )
+    cfg = BacktestConfig(symbol=symbol, start_date=date(2024, 6, 3), end_date=date(2024, 6, 12), initial_cash=Decimal("10000.00"), slippage_ticks=0)
+    res = DailyLedgerEngine().run(cfg, strat, bars, corp_actions=[action], security_info=_sec(symbol))
+
+    rej_by_date = {r.trade_date: r.reason_code for r in res.rejections}
+    assert rej_by_date[date(2024, 6, 6)] == "INVALID_SELL_LOT_SIZE"
+    assert rej_by_date[date(2024, 6, 7)] == "INVALID_SELL_LOT_SIZE"
+    sells = [t for t in res.trades if t.side == Side.SELL]
+    assert [(t.trade_date, t.quantity) for t in sells] == [
+        (date(2024, 6, 11), 199),
+        (date(2024, 6, 12), 100),
+    ]
+    assert res.final_shares == 0
+
+    # 再测同一 299 股持仓先卖 99 股（留 200 股）也允许
+    strat_99 = ScriptedStrategy(
+        {
+            date(2024, 6, 3): [OrderIntent(symbol=symbol, side=Side.BUY, signal_date=date(2024, 6, 3), quantity=100)],
+            date(2024, 6, 5): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 6, 5), quantity=99)],
+            date(2024, 6, 6): [OrderIntent(symbol=symbol, side=Side.SELL, signal_date=date(2024, 6, 6), quantity=200)],
+        }
+    )
+    res_99 = DailyLedgerEngine().run(cfg, strat_99, bars, corp_actions=[action], security_info=_sec(symbol))
+    sells_99 = [t for t in res_99.trades if t.side == Side.SELL]
+    assert [(t.trade_date, t.quantity) for t in sells_99] == [
+        (date(2024, 6, 6), 99),
+        (date(2024, 6, 7), 200),
+    ]
+    assert res_99.final_shares == 0

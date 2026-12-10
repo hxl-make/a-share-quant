@@ -117,7 +117,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="meta-item"><span class="k">快照 ID（离线复现凭证）</span><span class="v">{{ result.config.snapshot_id or "内存直跑" }}</span></div>
       <div class="meta-item"><span class="k">数据更新时间 / 截止日</span><span class="v">{{ result.config.data_updated_at or "-" }} / {{ result.config.data_cutoff_date or "-" }}</span></div>
       <div class="meta-item"><span class="k">策略参数</span><span class="v">{{ strategy_params_text }}</span></div>
-      <div class="meta-item"><span class="k">费用与滑点口径</span><span class="v">佣金 {{ commission_bps }}（最低 {{ result.config.min_commission }} 元，{% if result.config.regulatory_fees_included %}含规费{% else %}不含规费{% endif %}）；过户费按日查表；印花税卖方 2023-08-28 起 0.05%；滑点 {{ result.config.slippage_ticks }} 档（法定区间内截断）</span></div>
+      <div class="meta-item"><span class="k">费用与滑点口径</span><span class="v">佣金 {{ commission_bps }}（最低 {{ result.config.min_commission }} 元，{% if result.config.regulatory_fees_included %}含规费{% else %}不含规费{% endif %}）；过户费按日查表（2015-08-01 起核实，2022-04-29 起 0.001%）；印花税卖方 2023-08-28 起 0.05%；滑点 {{ result.config.slippage_ticks }} 档（法定区间内截断）</span></div>
     </div>
   </div>
 
@@ -269,12 +269,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <tr>
           <td>{{ d.record_date }}</td>
           <td>{{ d.ex_date }}</td>
-          <td>{{ d.pay_date }}</td>
+          <td>{{ d.pay_date if d.pay_date else "-" }}</td>
           <td class="num">{{ d.shares_entitled }}</td>
           <td class="num">{{ d.cash_div_per_share }}</td>
           <td class="num">{{ "%.2f"|format(d.gross_cash_amount|float) }}</td>
           <td class="num">{{ d.bonus_shares }}</td>
-          <td>{{ "已入现金 (" ~ d.settled_date ~ ")" if d.settled else "应收未到账" }}</td>
+          <td>{% if d.gross_cash_amount == 0 %}仅送转股{% elif d.settled %}已入现金 ({{ d.settled_date }}){% else %}应收未到账{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
