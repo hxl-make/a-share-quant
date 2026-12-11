@@ -9,13 +9,13 @@ from typing import Optional
 
 import requests
 
-from aquant.config import DataIntegrityError, normalize_symbol, to_tencent_code
+from aquant.config import DataIntegrityError, SourceRateLimitError, normalize_symbol, to_tencent_code
 from aquant.models import DailyBar
 
 TENCENT_FQKLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 
 
-class EndpointForbiddenError(RuntimeError):
+class EndpointForbiddenError(SourceRateLimitError, RuntimeError):
     """上游返回 HTTP 403 时立即停止访问该端点。"""
 
 

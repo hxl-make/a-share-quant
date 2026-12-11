@@ -17,6 +17,38 @@ from aquant.data.schema import SNAPSHOT_VERIFICATION_VERSION, init_schema
 from aquant.models import CorporateAction, DailyBar, SecurityInfo
 
 
+_BAR_DEC18_4_LIMIT = Decimal("100000000000000")
+_BAR_AMOUNT_LIMIT = Decimal("10000000000000000")
+_ACTION_DEC18_6_LIMIT = Decimal("1000000000000")
+_ACTION_FACTOR_LIMIT = Decimal("10000000000")
+_INT64_MAX = 9_223_372_036_854_775_807
+
+
+def _validate_decimal_field(
+    symbol: str,
+    event_date: Optional[date],
+    field_name: str,
+    val: Optional[Decimal],
+    abs_limit: Decimal,
+    *,
+    allow_negative: bool = False,
+) -> None:
+    if val is None:
+        return
+    if not isinstance(val, Decimal) or not val.is_finite():
+        raise DataIntegrityError(
+            symbol,
+            event_date,
+            f"待入库字段 {field_name}={val!r} 非有效有限十进制数，拒绝写入快照。",
+        )
+    if (not allow_negative and val < 0) or abs(val) >= abs_limit:
+        raise DataIntegrityError(
+            symbol,
+            event_date,
+            f"待入库字段 {field_name}={val!r} 超出存储范围（要求小于 {abs_limit}），拒绝写入快照。",
+        )
+
+
 @dataclass(frozen=True)
 class SnapshotMetadata:
     snapshot_id: str
@@ -192,6 +224,35 @@ class DataStore:
     def exists(self) -> bool:
         return self.db_path.exists()
 
+    def has_snapshot(self, snapshot_id: str) -> bool:
+        """只读检查指定 snapshot_id 是否已完整提交到 DuckDB。"""
+        if not self.db_path.exists():
+            return False
+        conn = duckdb.connect(str(self.db_path), read_only=True)
+        try:
+            cols = self._table_columns(conn, "snapshots")
+            if "snapshot_id" not in cols:
+                return False
+            row = conn.execute(
+                "SELECT 1 FROM snapshots WHERE snapshot_id = ? LIMIT 1",
+                [snapshot_id],
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def recover_and_verify(self) -> int:
+        """父进程在无子进程写锁冲突且持有库级排他锁时，完成 WAL 恢复与只读核验。"""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = duckdb.connect(str(self.db_path), read_only=False)
+        try:
+            init_schema(conn)
+            conn.execute("CHECKPOINT")
+            row = conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
     def write_snapshot(
         self,
         symbol: str,
@@ -244,6 +305,21 @@ class DataStore:
                     raise DataIntegrityError(sym, b.trade_date, "待入库非停牌日线存在非正价格。")
                 if b.high < max(b.open, b.close, b.low) or b.low > min(b.open, b.close, b.high):
                     raise DataIntegrityError(sym, b.trade_date, "待入库日线 OHLC 高低关系异常。")
+            if isinstance(b.volume, bool) or not isinstance(b.volume, int) or b.volume < 0 or b.volume > _INT64_MAX:
+                raise DataIntegrityError(
+                    sym,
+                    b.trade_date,
+                    f"待入库字段 volume={b.volume!r} 超出 BIGINT 存储范围（0..{_INT64_MAX}），拒绝写入快照。",
+                )
+            for fname, fval, flimit in (
+                ("open", b.open, _BAR_DEC18_4_LIMIT),
+                ("high", b.high, _BAR_DEC18_4_LIMIT),
+                ("low", b.low, _BAR_DEC18_4_LIMIT),
+                ("close", b.close, _BAR_DEC18_4_LIMIT),
+                ("preclose", b.preclose, _BAR_DEC18_4_LIMIT),
+                ("amount", b.amount, _BAR_AMOUNT_LIMIT),
+            ):
+                _validate_decimal_field(sym, b.trade_date, fname, fval, flimit)
 
         for a in corp_actions:
             a_sym = normalize_symbol(a.symbol)
@@ -253,6 +329,16 @@ class DataStore:
                     a.ex_date,
                     f"待入库公司行为标的 ({a_sym}) 与快照标的 ({sym}) 不一致。",
                 )
+            for fname, fval, flimit in (
+                ("cash_div_per_share", a.cash_div_per_share, _ACTION_DEC18_6_LIMIT),
+                ("bonus_ratio", a.bonus_ratio, _ACTION_DEC18_6_LIMIT),
+                ("transfer_ratio", a.transfer_ratio, _ACTION_DEC18_6_LIMIT),
+                ("allotment_ratio", a.allotment_ratio, _ACTION_DEC18_6_LIMIT),
+                ("allotment_price", a.allotment_price, _ACTION_DEC18_6_LIMIT),
+                ("ex_ref_price", a.ex_ref_price, _BAR_DEC18_4_LIMIT),
+                ("price_factor", a.price_factor, _ACTION_FACTOR_LIMIT),
+            ):
+                _validate_decimal_field(sym, a.ex_date, fname, fval, flimit, allow_negative=True)
 
         eff_has_cal = (not fallback_used) if has_independent_calendar is None else bool(has_independent_calendar)
         eff_has_actions = (not fallback_used) if has_corp_actions is None else bool(has_corp_actions)
@@ -423,8 +509,28 @@ class DataStore:
                     )
 
                 conn.execute("COMMIT")
+            except (
+                duckdb.ConversionException,
+                duckdb.OutOfRangeException,
+                duckdb.InvalidInputException,
+                duckdb.InvalidTypeException,
+                duckdb.TypeMismatchException,
+                duckdb.DataError,
+            ) as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise DataIntegrityError(
+                    sym,
+                    None,
+                    f"快照入库输入转换或数值范围异常 ({type(exc).__name__}): {exc}",
+                ) from exc
             except Exception:
-                conn.execute("ROLLBACK")
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
                 raise
         finally:
             conn.close()

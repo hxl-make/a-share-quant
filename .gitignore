@@ -18,6 +18,8 @@ env/
 # Local data & generated reports (never commit raw market data or local DuckDB files)
 /data/
 /reports/
+/pools/
+/runs/
 *.duckdb
 *.duckdb.wal
 *.duckdb.tmp

@@ -1,14 +1,23 @@
-"""aquant 命令行入口（支持 demo / fetch / backtest 三个子命令）。"""
+"""aquant 命令行入口（支持 demo / fetch / backtest / pool-fetch / batch）。"""
 
 from __future__ import annotations
 
 import argparse
 from datetime import date, datetime
 from decimal import Decimal
+import json
+import os
 from pathlib import Path
 import sys
 from typing import Optional, Sequence
 
+from aquant.batch import (
+    BatchConfigError,
+    BatchLockError,
+    BatchReplayError,
+    replay_batch,
+    run_batch,
+)
 from aquant.config import (
     AquantError,
     DEFAULT_DEMO_END,
@@ -18,101 +27,15 @@ from aquant.config import (
     normalize_symbol,
 )
 from aquant.data.fetcher import fetch_and_freeze_snapshot, load_or_fetch_snapshot
-from aquant.data.store import DataStore, SnapshotBundle, validate_snapshot_for_backtest
-from aquant.engine.ledger import DailyLedgerEngine
-from aquant.models import BacktestConfig, BacktestResult
-from aquant.report.html import export_csvs, generate_html_report
-from aquant.strategies import (
-    Strategy,
-    discover_strategies,
-    get_strategy,
-    list_strategies,
-    load_strategy_from_file,
-)
+from aquant.data.store import DataStore
+from aquant.models import BacktestResult
+from aquant.pools import DEFAULT_POOL_SEED, PoolFetchError, fetch_and_freeze_pool
+from aquant.runner import resolve_strategy, run_batch_worker_item, run_single_backtest
+from aquant.strategies import discover_strategies, get_strategy
 
 
 def _parse_iso_date(text: str) -> date:
     return datetime.strptime(text.strip(), "%Y-%m-%d").date()
-
-
-def _filter_bundle_window(
-    bundle: SnapshotBundle,
-    start_date: date,
-    end_date: date,
-) -> tuple[list, list, list]:
-    bars = [b for b in bundle.bars if start_date <= b.trade_date <= end_date]
-    cal = [d for d in bundle.trading_calendar if start_date <= d <= end_date]
-    acts = [a for a in bundle.corp_actions if start_date <= a.ex_date <= end_date]
-    return bars, cal, acts
-
-
-def _resolve_strategy(
-    strategy_arg: Optional[str],
-    strategy_file: Optional[str] = None,
-) -> Strategy:
-    """按注册名称或单文件路径解析策略实例（支持自动发现与 --strategy-file）。"""
-    discover_strategies()
-    if strategy_file:
-        return load_strategy_from_file(strategy_file, strategy_name=strategy_arg)
-
-    if strategy_arg:
-        candidate_path = Path(strategy_arg)
-        if strategy_arg.lower().endswith(".py") or (candidate_path.exists() and candidate_path.is_file()):
-            return load_strategy_from_file(candidate_path)
-        return get_strategy(strategy_arg)
-
-    return get_strategy("ma_cross")
-
-
-def _run_and_report(
-    bundle: SnapshotBundle,
-    symbol: str,
-    start_date: date,
-    end_date: date,
-    strategy: Strategy,
-    initial_cash: Decimal,
-    slippage_ticks: int,
-    output_dir: Path,
-    report_name: Optional[str] = None,
-) -> tuple[BacktestResult, Path, dict[str, Path]]:
-    # demo 与 backtest 共用入口：强制核对标的、日期覆盖、事件/状态/独立日历完整性，禁止降级源出具正式盈亏
-    validate_snapshot_for_backtest(bundle, symbol=symbol, start_date=start_date, end_date=end_date)
-
-    bars, cal, acts = _filter_bundle_window(bundle, start_date, end_date)
-    meta = bundle.metadata
-
-    config = BacktestConfig(
-        symbol=symbol,
-        start_date=start_date,
-        end_date=end_date,
-        initial_cash=initial_cash,
-        slippage_ticks=slippage_ticks,
-        snapshot_id=meta.snapshot_id,
-        data_source=meta.primary_source,
-        data_updated_at=meta.created_at,
-        data_cutoff_date=meta.cutoff_date,
-        degraded_warnings=meta.degraded_notes,
-    )
-    result = DailyLedgerEngine().run(
-        config=config,
-        strategy=strategy,
-        bars=bars,
-        corp_actions=acts,
-        security_info=bundle.security_info,
-        trading_calendar=cal,
-    )
-
-    stem = (
-        report_name
-        or f"{symbol.replace('.', '_')}_{strategy.name}_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}"
-    )
-    html_path = generate_html_report(
-        result=result,
-        output_path=output_dir / f"{stem}.html",
-        security_name=bundle.security_info.name if bundle.security_info else "",
-    )
-    csv_paths = export_csvs(result=result, output_dir=output_dir, prefix=stem)
-    return result, html_path, csv_paths
 
 
 def _print_summary(result: BacktestResult, html_path: Path, csv_paths: dict[str, Path]) -> None:
@@ -123,7 +46,7 @@ def _print_summary(result: BacktestResult, html_path: Path, csv_paths: dict[str,
     win_rate = f"{m['win_rate'] * 100:.2f}%" if m["win_rate"] is not None else "无可用值"
 
     print("=" * 68)
-    print(f"aquant v0.1 回测完成 | {result.config.symbol} | 策略: {result.strategy_name}")
+    print(f"aquant 回测完成 | {result.config.symbol} | 策略: {result.strategy_name}")
     print(f"区间: {result.config.start_date} ~ {result.config.end_date} | 交易日: {m['trading_days']}")
     print(f"数据来源: {result.config.data_source} | 快照: {result.config.snapshot_id}")
     print(f"数据更新时间: {result.config.data_updated_at} | 截止日: {result.config.data_cutoff_date}")
@@ -146,17 +69,16 @@ def _print_summary(result: BacktestResult, html_path: Path, csv_paths: dict[str,
 
 
 def build_parser() -> argparse.ArgumentParser:
-    # 建立 CLI 参数前自动发现本地策略模块
     available_strategies = discover_strategies()
 
     parser = argparse.ArgumentParser(
         prog="aquant",
-        description="aquant v0.1 — A股本地免费量化策略研究与回测工具",
+        description="aquant v0.2 — A股本地免费量化策略研究与回测工具",
     )
     parser.add_argument(
         "--db",
-        default="data/aquant.duckdb",
-        help="本地 DuckDB 文件路径（默认 data/aquant.duckdb）",
+        default=None,
+        help="本地 DuckDB 文件路径（默认 data/aquant.duckdb；--resume/--replay 自动读取原批次路径）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -204,6 +126,82 @@ def build_parser() -> argparse.ArgumentParser:
     p_bt.add_argument("--refresh", action="store_true", help="强制联网刷新快照")
     p_bt.add_argument("--output-dir", default="reports", help="报告输出目录（默认 reports）")
 
+    # 4) pool-fetch
+    p_pool = sub.add_parser(
+        "pool-fetch",
+        help="显式拉取并冻结股票池 JSON（同花顺 Top100 / 东财人气 Top100 / 热门100+随机科技900）",
+    )
+    p_pool.add_argument(
+        "--source",
+        default="hot100_tech900",
+        choices=["ths", "eastmoney", "hot100_tech900"],
+        help="股票池来源：ths（同花顺日榜前100）、eastmoney（东财人气前100）、hot100_tech900（热门100+随机科技900，默认）",
+    )
+    p_pool.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="请求标的数（ths/eastmoney 默认 100，hot100_tech900 默认 1000）",
+    )
+    p_pool.add_argument(
+        "--hot-source",
+        default="ths",
+        choices=["ths", "eastmoney"],
+        help="hot100_tech900 组合池中热门 100 的来源（默认 ths）",
+    )
+    p_pool.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_POOL_SEED,
+        help=f"hot100_tech900 随机科技股固定种子（默认 {DEFAULT_POOL_SEED}）",
+    )
+    p_pool.add_argument("--output", required=True, help="冻结池输出 JSON 路径")
+
+    # 5) batch
+    p_batch = sub.add_parser(
+        "batch",
+        help="对冻结股票池执行批量串行回测、断点续跑与离线汇总报告",
+    )
+    p_batch.add_argument("--pool", default=None, help="冻结股票池 JSON 文件路径")
+    p_batch.add_argument("--start", default=None, help="开始日期 YYYY-MM-DD")
+    p_batch.add_argument("--end", default=None, help="结束日期 YYYY-MM-DD")
+    p_batch.add_argument(
+        "--strategy",
+        default=None,
+        help=f"策略名称（已自动发现: {', '.join(available_strategies)}；默认 ma_cross）或 .py 路径",
+    )
+    p_batch.add_argument("--strategy-file", default=None, help="单文件策略 .py 路径")
+    p_batch.add_argument("--cash", default=None, help=f"每只独立初始资金（默认 {DEFAULT_INITIAL_CASH}）")
+    p_batch.add_argument("--slippage-ticks", type=int, default=None, help="滑点档位（默认 1）")
+    p_batch.add_argument("--run-dir", default=None, help="运行工作目录（保存 manifest/checkpoints/汇总）")
+    p_batch.add_argument("--resume", default=None, help="从指定运行目录断点续跑")
+    p_batch.add_argument("--retry-failed", action="store_true", help="续跑时重试先前 failed 的标的")
+    p_batch.add_argument("--replay", default=None, help="对已完成运行目录执行离线真实重算")
+    p_batch.add_argument("--output-dir", default=None, help="--replay 汇总报告输出目录")
+    p_batch.add_argument("--offline", action="store_true", help="离线模式：仅读本地快照")
+    p_batch.add_argument("--refresh", action="store_true", help="强制联网重拉快照")
+    p_batch.add_argument("--timeout-seconds", type=float, default=120.0, help="单只子进程超时秒数（默认 120）")
+    p_batch.add_argument("--request-interval", type=float, default=0.5, help="在线抓取请求最小间隔秒数（默认 0.5）")
+    p_batch.add_argument("--socket-timeout", type=float, default=30.0, help="单次网络 socket 超时秒数（默认 30）")
+    p_batch.add_argument("--save-detail-reports", action="store_true", help="可选输出单股详情 HTML/CSV（默认关闭）")
+
+    # 6) _batch-worker (internal)
+    p_worker = sub.add_parser("_batch-worker", help=argparse.SUPPRESS)
+    p_worker.add_argument("--symbol", required=True)
+    p_worker.add_argument("--start", required=True)
+    p_worker.add_argument("--end", required=True)
+    p_worker.add_argument("--strategy", default=None)
+    p_worker.add_argument("--strategy-file", default=None)
+    p_worker.add_argument("--cash", default=str(DEFAULT_INITIAL_CASH))
+    p_worker.add_argument("--slippage-ticks", type=int, default=1)
+    p_worker.add_argument("--snapshot-id", default=None)
+    p_worker.add_argument("--reused-snapshot", action="store_true")
+    p_worker.add_argument("--offline", action="store_true")
+    p_worker.add_argument("--write-detail-reports", action="store_true")
+    p_worker.add_argument("--detail-output-dir", default=None)
+    p_worker.add_argument("--result-file", required=True)
+    p_worker.add_argument("--socket-timeout", type=float, default=30.0)
+
     return parser
 
 
@@ -216,10 +214,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
-    store = DataStore(args.db)
+    effective_db = args.db or "data/aquant.duckdb"
 
     try:
         if args.command == "demo":
+            store = DataStore(effective_db)
             sym = DEFAULT_DEMO_SYMBOL
             bundle = load_or_fetch_snapshot(
                 store=store,
@@ -231,7 +230,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 refresh=args.refresh,
                 require_valid=True,
             )
-            result, html_path, csv_paths = _run_and_report(
+            result, html_path, csv_paths = run_single_backtest(
                 bundle=bundle,
                 symbol=sym,
                 start_date=DEFAULT_DEMO_START,
@@ -241,11 +240,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 slippage_ticks=args.slippage_ticks,
                 output_dir=Path(args.output_dir),
                 report_name="demo_600000_SH_ma_cross",
+                write_reports=True,
             )
+            assert html_path is not None
             _print_summary(result, html_path, csv_paths)
             return 0
 
         if args.command == "fetch":
+            store = DataStore(effective_db)
             sym = normalize_symbol(args.symbol)
             start_d = _parse_iso_date(args.start)
             end_d = _parse_iso_date(args.end)
@@ -266,10 +268,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "backtest":
+            store = DataStore(effective_db)
             sym = normalize_symbol(args.symbol)
             start_d = _parse_iso_date(args.start)
             end_d = _parse_iso_date(args.end)
-            strategy = _resolve_strategy(args.strategy, strategy_file=args.strategy_file)
+            strategy = resolve_strategy(args.strategy, strategy_file=args.strategy_file)
             bundle = load_or_fetch_snapshot(
                 store=store,
                 symbol=sym,
@@ -280,7 +283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 refresh=args.refresh,
                 require_valid=True,
             )
-            result, html_path, csv_paths = _run_and_report(
+            result, html_path, csv_paths = run_single_backtest(
                 bundle=bundle,
                 symbol=sym,
                 start_date=start_d,
@@ -289,12 +292,160 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 initial_cash=Decimal(str(args.cash)),
                 slippage_ticks=args.slippage_ticks,
                 output_dir=Path(args.output_dir),
+                write_reports=True,
             )
+            assert html_path is not None
             _print_summary(result, html_path, csv_paths)
+            return 0
+
+        if args.command == "pool-fetch":
+            default_limit = 1000 if args.source == "hot100_tech900" else 100
+            limit = default_limit if args.limit is None else int(args.limit)
+            pool = fetch_and_freeze_pool(
+                source=args.source,
+                limit=limit,
+                output_path=args.output,
+                hot_source=args.hot_source,
+                seed=args.seed,
+            )
+            mb_cnt = sum(1 for it in pool.items if it.board_prefix == "MAINBOARD")
+            print(
+                f"已冻结股票池: {args.output} | pool_id={pool.pool_id[:12]}... | "
+                f"来源={pool.source} ({pool.rank_type}) | 总数={pool.actual_count} | "
+                f"初筛主板={mb_cnt} / 非主板={pool.actual_count - mb_cnt} | "
+                f"抓取日期(上海)={pool.fetched_date_shanghai}"
+            )
+            return 0
+
+        if args.command == "batch":
+            if args.resume and args.replay:
+                raise BatchConfigError("--resume 与 --replay 不能同时传入。")
+
+            if args.replay:
+                if any(
+                    x is not None
+                    for x in (
+                        args.pool,
+                        args.start,
+                        args.end,
+                        args.strategy,
+                        args.strategy_file,
+                        args.cash,
+                        args.slippage_ticks,
+                        args.run_dir,
+                    )
+                ):
+                    raise BatchConfigError("--replay 不允许同时传入冲突的 --pool / --start / --end / --strategy / --cash / --slippage-ticks 参数。")
+                if args.db is not None:
+                    # 校验传入的 --db 是否与原批次一致
+                    m_path = Path(args.replay).resolve() / "manifest.json"
+                    if m_path.exists():
+                        rec_db = Path(json.loads(m_path.read_text(encoding="utf-8"))["db_path"]).resolve()
+                        if Path(args.db).resolve() != rec_db:
+                            raise BatchConfigError(
+                                f"--replay 传入的 --db ({Path(args.db).resolve()}) 与原批次 ({rec_db}) 不一致。"
+                            )
+                summary = replay_batch(run_dir=args.replay, output_dir=args.output_dir)
+                print(
+                    f"离线复现完成: status={summary.status} | total={summary.total_count} | "
+                    f"success={summary.success_count} skipped={summary.skipped_count} failed={summary.failed_count} | "
+                    f"HTML={summary.html_path}"
+                )
+                return summary.exit_code
+
+            if args.resume:
+                if args.run_dir is not None and Path(args.run_dir).resolve() != Path(args.resume).resolve():
+                    raise BatchConfigError("--resume 与 --run-dir 指向不同目录。")
+                if any(
+                    x is not None
+                    for x in (
+                        args.pool,
+                        args.start,
+                        args.end,
+                        args.strategy,
+                        args.strategy_file,
+                        args.cash,
+                        args.slippage_ticks,
+                    )
+                ):
+                    raise BatchConfigError(
+                        "--resume 不允许同时传入与原批次冲突的新 --pool / --start / --end / --strategy / --strategy-file / --cash / --slippage-ticks 参数。"
+                    )
+                summary = run_batch(
+                    run_dir=args.resume,
+                    db_path=args.db,
+                    offline=args.offline,
+                    refresh=args.refresh,
+                    resume=True,
+                    retry_failed=args.retry_failed,
+                    timeout_seconds=args.timeout_seconds,
+                    request_interval=args.request_interval,
+                    write_detail_reports=args.save_detail_reports,
+                    socket_timeout=args.socket_timeout,
+                )
+            else:
+                if not args.pool or not args.start or not args.end:
+                    raise BatchConfigError("初次运行 batch 必须提供 --pool、--start 与 --end。")
+                rdir = args.run_dir or f"runs/batch_{Path(args.pool).stem}_{args.start}_{args.end}"
+                summary = run_batch(
+                    run_dir=rdir,
+                    db_path=effective_db,
+                    pool_path=args.pool,
+                    start_date=_parse_iso_date(args.start),
+                    end_date=_parse_iso_date(args.end),
+                    strategy_arg=args.strategy,
+                    strategy_file=args.strategy_file,
+                    initial_cash=Decimal(str(args.cash)) if args.cash is not None else None,
+                    slippage_ticks=args.slippage_ticks,
+                    offline=args.offline,
+                    refresh=args.refresh,
+                    resume=False,
+                    retry_failed=args.retry_failed,
+                    timeout_seconds=args.timeout_seconds,
+                    request_interval=args.request_interval,
+                    write_detail_reports=args.save_detail_reports,
+                    socket_timeout=args.socket_timeout,
+                )
+
+            print(
+                f"批量回测结束 (exit={summary.exit_code}, status={summary.status}) | "
+                f"total={summary.total_count} | success={summary.success_count} | "
+                f"skipped={summary.skipped_count} | failed={summary.failed_count} | "
+                f"pending={summary.pending_count}\n"
+                f"汇总 HTML: {summary.html_path}\n"
+                f"汇总 CSV:  {summary.csv_path}"
+            )
+            return summary.exit_code
+
+        if args.command == "_batch-worker":
+            wres = run_batch_worker_item(
+                db_path=effective_db,
+                symbol=args.symbol,
+                start_date=_parse_iso_date(args.start),
+                end_date=_parse_iso_date(args.end),
+                strategy_arg=args.strategy,
+                strategy_file=args.strategy_file,
+                initial_cash=Decimal(str(args.cash)),
+                slippage_ticks=args.slippage_ticks,
+                bound_snapshot_id=args.snapshot_id,
+                reused_snapshot=args.reused_snapshot,
+                offline=args.offline,
+                write_detail_reports=args.write_detail_reports,
+                detail_output_dir=Path(args.detail_output_dir) if args.detail_output_dir else None,
+                socket_timeout=args.socket_timeout,
+            )
+            out_p = Path(args.result_file)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p = out_p.with_suffix(out_p.suffix + f".{os.getpid()}.tmp")
+            tmp_p.write_text(json.dumps(wres.to_dict(), ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_p, out_p)
             return 0
 
         parser.error(f"未知命令: {args.command}")
         return 2
-    except (AquantError, FileNotFoundError, KeyError, ValueError) as exc:
+    except (BatchConfigError, BatchLockError) as exc:
+        print(f"[参数/配置错误] {exc}", file=sys.stderr)
+        return 2
+    except (PoolFetchError, BatchReplayError, AquantError, FileNotFoundError, KeyError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return 1

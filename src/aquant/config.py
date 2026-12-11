@@ -35,6 +35,14 @@ class AquantError(Exception):
     """aquant 基础异常。"""
 
 
+class TransientSourceError(AquantError, RuntimeError):
+    """数据源短暂网络、登录或超时错误（允许有界重试，隔离记为 failed_network）。"""
+
+
+class SourceRateLimitError(AquantError, RuntimeError):
+    """数据源触发限频/封禁（HTTP 403/429 等），应立即暂停联网并保留 pending 待恢复。"""
+
+
 class UnsupportedScopeError(AquantError):
     """标的或交易日超出 v0.1 已验收规则覆盖范围时抛出。"""
 
