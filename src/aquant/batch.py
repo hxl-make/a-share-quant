@@ -253,6 +253,7 @@ def _default_item_record(item: PoolItem, pool_source: str) -> dict[str, Any]:
         "reason_detail": "",
         "bound_snapshot_id": "",
         "reused_snapshot": False,
+        "snapshot_commit_unverified": False,
         "snapshot_id": "",
         "snapshot_source": "",
         "snapshot_created_at": "",
@@ -625,9 +626,14 @@ def run_batch(
                     # 一律沿用原绑定 ID，绝不因失败重试而暗中切换成库里新增的最新快照！
                     existing_bound = str(rec.get("bound_snapshot_id") or "").strip()
                     existing_committed = str(rec.get("snapshot_id") or "").strip()
+                    existing_unverified = bool(rec.get("snapshot_commit_unverified", False))
                     if existing_bound or existing_committed:
                         bound_id = existing_bound or existing_committed
-                        reused = bool(rec.get("reused_snapshot", False)) or bool(existing_committed)
+                        reused = (
+                            bool(rec.get("reused_snapshot", False))
+                            or bool(existing_committed)
+                            or existing_unverified
+                        )
                     else:
                         cached = (
                             None
@@ -685,11 +691,62 @@ def run_batch(
                         wres.status == "failed" and "子进程异常退出" in wres.reason_detail
                     ):
                         if store.exists():
-                            store.recover_and_verify()
+                            try:
+                                store.recover_and_verify()
+                            except (duckdb.Error, OSError) as exc:
+                                if bound_id and not reused:
+                                    batch_status = _mark_unverified_and_pause(
+                                        rec,
+                                        item_file=item_file,
+                                        log_path=log_path,
+                                        code=code,
+                                        bound_id=bound_id,
+                                        existing_committed=existing_committed,
+                                        detail=(
+                                            f"超时/崩溃后 WAL 恢复失败，快照 {bound_id} 提交状态待核验，禁止重抓 "
+                                            f"({type(exc).__name__}: {exc}；原失败: {wres.reason_detail})"
+                                        ),
+                                    )
+                                else:
+                                    rec["status"] = "pending"
+                                    rec["reason_code"] = "pending"
+                                    rec["reason_detail"] = f"超时/崩溃后 WAL 恢复失败 ({type(exc).__name__}: {exc})"
+                                    _atomic_write_json(item_file, rec)
+                                    _log_line(log_path, f"[全局故障] {code}: {rec['reason_detail']}")
+                                    batch_status = "global_fatal"
+                                break
 
                     if wres.status == "global_fatal":
+                        persisted_reused = bool(reused) or bool(wres.reused_snapshot) or bool(existing_committed)
+                        persisted_snapshot_id = wres.snapshot_id or existing_committed
+                        unverified = bool(existing_unverified)
+                        if not persisted_reused and bound_id and store.exists():
+                            try:
+                                if store.has_snapshot(bound_id):
+                                    persisted_reused = True
+                                    persisted_snapshot_id = persisted_snapshot_id or bound_id
+                                    unverified = False
+                            except (duckdb.Error, OSError) as exc:
+                                batch_status = _mark_unverified_and_pause(
+                                    rec,
+                                    item_file=item_file,
+                                    log_path=log_path,
+                                    code=code,
+                                    bound_id=bound_id,
+                                    existing_committed=existing_committed,
+                                    detail=(
+                                        f"全局故障后无法核验快照 {bound_id} 提交状态，状态待核验，禁止重抓 "
+                                        f"({type(exc).__name__}: {exc}；原故障: {wres.reason_detail})"
+                                    ),
+                                )
+                                break
                         rec["status"] = "pending"
-                        rec["reason_code"] = "pending"
+                        rec["reason_code"] = "pending_snapshot_verify" if unverified else "pending"
+                        rec["reason_detail"] = wres.reason_detail
+                        rec["bound_snapshot_id"] = bound_id
+                        rec["reused_snapshot"] = persisted_reused
+                        rec["snapshot_commit_unverified"] = unverified
+                        rec["snapshot_id"] = persisted_snapshot_id
                         _atomic_write_json(item_file, rec)
                         _log_line(log_path, f"[全局故障] {code}: {wres.reason_detail}")
                         batch_status = "global_fatal"
@@ -705,13 +762,26 @@ def run_batch(
 
                     persisted_snapshot_id = wres.snapshot_id or existing_committed
                     persisted_reused = bool(reused) or bool(wres.reused_snapshot) or bool(existing_committed)
+                    snapshot_commit_unverified = False
                     if not persisted_reused and bound_id and wres.status == "failed" and store.exists():
                         try:
                             if store.has_snapshot(bound_id):
                                 persisted_reused = True
                                 persisted_snapshot_id = persisted_snapshot_id or bound_id
-                        except duckdb.Error:
-                            pass
+                        except (duckdb.Error, OSError) as exc:
+                            batch_status = _mark_unverified_and_pause(
+                                rec,
+                                item_file=item_file,
+                                log_path=log_path,
+                                code=code,
+                                bound_id=bound_id,
+                                existing_committed=existing_committed,
+                                detail=(
+                                    f"无法核验快照 {bound_id} 提交状态，状态待核验，禁止重抓 "
+                                    f"({type(exc).__name__}: {exc}；原失败: {wres.reason_detail})"
+                                ),
+                            )
+                            break
 
                     rec.update(
                         {
@@ -724,6 +794,7 @@ def run_batch(
                             "snapshot_created_at": wres.snapshot_created_at or rec.get("snapshot_created_at", ""),
                             "snapshot_cutoff_date": wres.snapshot_cutoff_date or rec.get("snapshot_cutoff_date", ""),
                             "reused_snapshot": persisted_reused,
+                            "snapshot_commit_unverified": snapshot_commit_unverified,
                             "net_return": wres.net_return,
                             "annualized_return": wres.annualized_return,
                             "max_drawdown": wres.max_drawdown,
@@ -796,6 +867,29 @@ def run_batch(
                 )
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
+
+
+def _mark_unverified_and_pause(
+    rec: dict[str, Any],
+    *,
+    item_file: Path,
+    log_path: Path,
+    code: str,
+    bound_id: str,
+    existing_committed: str,
+    detail: str,
+) -> str:
+    """当 DuckDB 核验异常导致无法确认预分配快照是否已提交时，持久化待核验状态并按全局故障暂停。"""
+    rec["status"] = "pending"
+    rec["reason_code"] = "pending_snapshot_verify"
+    rec["reason_detail"] = detail
+    rec["bound_snapshot_id"] = bound_id
+    rec["reused_snapshot"] = True
+    rec["snapshot_commit_unverified"] = True
+    rec["snapshot_id"] = existing_committed
+    _atomic_write_json(item_file, rec)
+    _log_line(log_path, f"[全局故障] {code}: {detail}")
+    return "global_fatal"
 
 
 def _log_progress(

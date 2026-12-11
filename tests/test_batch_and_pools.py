@@ -1601,3 +1601,208 @@ def test_round2_baostock_login_rate_limit_pauses_immediately_without_retry(tmp_p
     assert summary.failed_count == 0
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "paused"
+
+
+def test_round3_unverified_snapshot_lock_pauses_and_blocks_refetch_with_uncommitted_control(tmp_path: Path) -> None:
+    """复审第 3 轮回归：真实文件锁导致 has_snapshot 抛 duckdb.IOException 时保留绑定并暂停，且禁止重抓；对照已核明未提交可重试。"""
+    import shutil
+
+    bars_orig = _make_sample_bars("600000.SH", start_price="10.00", trend="up_cross")
+    bars_alt = _make_sample_bars("600000.SH", start_price="20.00", trend="down_cross")
+    cal = tuple(b.trade_date for b in bars_orig)
+    start_d, end_d = bars_orig[0].trade_date, bars_orig[-1].trade_date
+    sec = SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10), None)
+
+    pool_path = tmp_path / "pool_lock.json"
+    _write_test_pool(
+        pool_path,
+        [PoolItem("600000.SH", "600000", "浦发银行", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1)],
+    )
+
+    db_path = tmp_path / "lock_test.duckdb"
+    run_dir = tmp_path / "run_lock"
+    lock_holder_procs: list[subprocess.Popen[str]] = []
+
+    def _commit_then_fail_and_lock_worker(**kwargs: Any) -> WorkerItemResult:
+        # 1) 测试 worker 先真实提交预分配 ID 的行情
+        bound_sid = kwargs["bound_snapshot_id"]
+        assert bound_sid and kwargs["reused_snapshot"] is False
+        DataStore(kwargs["db_path"]).write_snapshot(
+            symbol="600000.SH",
+            start_date=kwargs["start_date"],
+            end_date=kwargs["end_date"],
+            bars=bars_orig,
+            trading_calendar=cal,
+            corp_actions=[],
+            security_info=sec,
+            primary_source="baostock",
+            snapshot_id=bound_sid,
+            has_independent_calendar=True,
+            has_corp_actions=True,
+            has_security_status=True,
+        )
+        # 2) 启动外部子进程持有 DuckDB 写连接，使父进程随后调用 has_snapshot 时触发真实文件锁 duckdb.IOException
+        ready_flag = tmp_path / "duckdb_locked.ready"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import duckdb, time\n"
+                    "from pathlib import Path\n"
+                    f"conn = duckdb.connect(r'{kwargs['db_path']}', read_only=False)\n"
+                    f"Path(r'{ready_flag}').write_text('locked', encoding='utf-8')\n"
+                    "time.sleep(15)\n"
+                ),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        lock_holder_procs.append(proc)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not ready_flag.exists():
+            assert proc.poll() is None
+            time.sleep(0.02)
+        assert ready_flag.exists()
+        # 3) 返回个股失败（不填 snapshot_id）
+        return WorkerItemResult(
+            code="600000.SH",
+            status="failed",
+            reason_code="failed_data",
+            reason_detail="模拟提交后回测校验失败",
+        )
+
+    try:
+        s_lock = run_batch(
+            run_dir=run_dir,
+            db_path=db_path,
+            pool_path=pool_path,
+            start_date=start_d,
+            end_date=end_d,
+            offline=False,
+            request_interval=0.0,
+            worker_runner=_commit_then_fail_and_lock_worker,
+        )
+    finally:
+        for p in lock_holder_procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    # 无法核验时必须按全局故障暂停（退出码 1），持久化待核验与禁止重抓标志并保留原绑定 ID
+    assert s_lock.exit_code == 1
+    assert s_lock.status == "global_fatal"
+    assert s_lock.pending_count == 1
+    manifest_lock = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_lock["status"] == "global_fatal"
+
+    item_path = run_dir / "items" / "0001_600000_SH.json"
+    rec_locked = json.loads(item_path.read_text(encoding="utf-8"))
+    orig_bound_id = rec_locked["bound_snapshot_id"]
+    assert orig_bound_id
+    assert rec_locked["status"] == "pending"
+    assert rec_locked["reason_code"] == "pending_snapshot_verify"
+    assert "待核验" in rec_locked["reason_detail"] and "禁止重抓" in rec_locked["reason_detail"]
+    assert rec_locked["reused_snapshot"] is True
+    assert rec_locked["snapshot_commit_unverified"] is True
+    assert rec_locked["snapshot_id"] == ""
+    assert DataStore(db_path).has_snapshot(orig_bound_id)
+
+    # 复制两份独立场景验证恢复行为：
+    # 场景 A：库中存在原 ID -> 恢复继续读取该原快照，不调用数据源且完成成功
+    run_dir_keep = tmp_path / "run_lock_keep"
+    shutil.copytree(run_dir, run_dir_keep)
+    with patch("aquant.runner.fetch_from_baostock") as mock_fetch_a:
+        s_keep = run_batch(
+            run_dir=run_dir_keep,
+            resume=True,
+            retry_failed=True,
+            offline=False,
+            request_interval=0.0,
+            worker_runner=_inproc_worker,
+        )
+        assert mock_fetch_a.call_count == 0
+    assert s_keep.exit_code == 0
+    rec_keep = json.loads((run_dir_keep / "items" / "0001_600000_SH.json").read_text(encoding="utf-8"))
+    assert rec_keep["status"] == "success"
+    assert rec_keep["snapshot_id"] == orig_bound_id
+    assert rec_keep["reused_snapshot"] is True
+    assert rec_keep["snapshot_commit_unverified"] is False
+
+    # 场景 B：模拟数据库恢复到缺少该快照的版本 -> 即使在线 --resume --retry-failed 也必须保留错误且禁止重抓
+    db_path.unlink()
+    DataStore(db_path).recover_and_verify()
+    assert not DataStore(db_path).has_snapshot(orig_bound_id)
+
+    alt_fetch = BaoStockFetchResult(
+        security_info=sec,
+        bars=tuple(bars_alt),
+        trading_calendar=cal,
+        corp_actions=(),
+    )
+    with patch("aquant.runner.fetch_from_baostock", return_value=alt_fetch) as mock_fetch_b:
+        s_missing = run_batch(
+            run_dir=run_dir,
+            resume=True,
+            retry_failed=True,
+            offline=False,
+            request_interval=0.0,
+            worker_runner=_inproc_worker,
+        )
+        assert mock_fetch_b.call_count == 0
+    assert s_missing.exit_code == 3
+    assert s_missing.failed_count == 1
+    assert s_missing.success_count == 0
+    rec_missing = json.loads(item_path.read_text(encoding="utf-8"))
+    assert rec_missing["status"] == "failed"
+    assert rec_missing["reason_code"] == "failed_data"
+    assert rec_missing["bound_snapshot_id"] == orig_bound_id
+    assert rec_missing["reused_snapshot"] is True
+    assert not DataStore(db_path).has_snapshot(orig_bound_id)
+
+    # 场景 C（对照）：已核明确实未提交的预分配 ID -> 保留 failed 与 reused_snapshot=False，--resume --retry-failed 可继续抓取
+    db_ctrl = tmp_path / "ctrl.duckdb"
+    run_ctrl = tmp_path / "run_ctrl"
+
+    def _fail_without_commit(**kwargs: Any) -> WorkerItemResult:
+        return WorkerItemResult(
+            code="600000.SH",
+            status="failed",
+            reason_code="failed_network",
+            reason_detail="模拟拉数前网络超时（未写入库）",
+        )
+
+    s_ctrl_1 = run_batch(
+        run_dir=run_ctrl,
+        db_path=db_ctrl,
+        pool_path=pool_path,
+        start_date=start_d,
+        end_date=end_d,
+        offline=False,
+        request_interval=0.0,
+        worker_runner=_fail_without_commit,
+    )
+    assert s_ctrl_1.exit_code == 3
+    rec_ctrl_1 = json.loads((run_ctrl / "items" / "0001_600000_SH.json").read_text(encoding="utf-8"))
+    ctrl_bound_id = rec_ctrl_1["bound_snapshot_id"]
+    assert ctrl_bound_id
+    assert rec_ctrl_1["status"] == "failed"
+    assert rec_ctrl_1["reused_snapshot"] is False
+    assert rec_ctrl_1["snapshot_commit_unverified"] is False
+    assert rec_ctrl_1["snapshot_id"] == ""
+
+    with patch("aquant.runner.fetch_from_baostock", return_value=alt_fetch) as mock_fetch_c:
+        s_ctrl_2 = run_batch(
+            run_dir=run_ctrl,
+            resume=True,
+            retry_failed=True,
+            offline=False,
+            request_interval=0.0,
+            worker_runner=_inproc_worker,
+        )
+        assert mock_fetch_c.call_count == 1
+    assert s_ctrl_2.exit_code == 0
+    rec_ctrl_2 = json.loads((run_ctrl / "items" / "0001_600000_SH.json").read_text(encoding="utf-8"))
+    assert rec_ctrl_2["snapshot_id"] == ctrl_bound_id
+    assert DataStore(db_ctrl).has_snapshot(ctrl_bound_id)
