@@ -356,6 +356,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.resume:
                 if args.run_dir is not None and Path(args.run_dir).resolve() != Path(args.resume).resolve():
                     raise BatchConfigError("--resume 与 --run-dir 指向不同目录。")
+                if any(
+                    x is not None
+                    for x in (
+                        args.pool,
+                        args.start,
+                        args.end,
+                        args.strategy,
+                        args.strategy_file,
+                        args.cash,
+                        args.slippage_ticks,
+                    )
+                ):
+                    raise BatchConfigError(
+                        "--resume 不允许同时传入与原批次冲突的新 --pool / --start / --end / --strategy / --strategy-file / --cash / --slippage-ticks 参数。"
+                    )
                 summary = run_batch(
                     run_dir=args.resume,
                     db_path=args.db,

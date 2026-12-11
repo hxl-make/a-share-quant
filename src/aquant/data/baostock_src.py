@@ -35,31 +35,75 @@ class BaoStockFetchResult:
     warnings: tuple[str, ...] = ()
 
 
-def _parse_date(raw: str) -> Optional[date]:
+def _parse_date(
+    raw: str,
+    *,
+    symbol: str = "MARKET",
+    field_name: str = "date",
+    trade_date: Optional[date] = None,
+) -> Optional[date]:
     s = (raw or "").strip()
     if not s:
         return None
-    return datetime.strptime(s, "%Y-%m-%d").date()
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise DataIntegrityError(
+            symbol,
+            trade_date,
+            f"BaoStock 字段 {field_name} 日期解析失败: {raw!r}",
+        ) from exc
 
 
-def _parse_decimal(raw: str, default: Optional[Decimal] = Decimal("0")) -> Optional[Decimal]:
+def _parse_decimal(
+    raw: str,
+    default: Optional[Decimal] = Decimal("0"),
+    *,
+    symbol: str = "MARKET",
+    field_name: str = "decimal",
+    trade_date: Optional[date] = None,
+) -> Optional[Decimal]:
     s = (raw or "").strip()
     if not s:
         return default
     try:
-        return Decimal(s)
-    except InvalidOperation:
-        return default
+        val = Decimal(s)
+    except InvalidOperation as exc:
+        raise DataIntegrityError(
+            symbol,
+            trade_date,
+            f"BaoStock 字段 {field_name} 数值解析失败: {raw!r}",
+        ) from exc
+    if not val.is_finite():
+        raise DataIntegrityError(
+            symbol,
+            trade_date,
+            f"BaoStock 字段 {field_name} 数值非法（非有限数）: {raw!r}",
+        )
+    return val
 
 
-def _parse_int_shares(raw: str) -> int:
+def _parse_int_shares(
+    raw: str,
+    *,
+    symbol: str = "MARKET",
+    field_name: str = "volume",
+    trade_date: Optional[date] = None,
+) -> int:
     s = (raw or "").strip()
     if not s:
         return 0
     try:
-        return int(Decimal(s))
-    except (InvalidOperation, ValueError):
-        return 0
+        val = Decimal(s)
+        if not val.is_finite():
+            raise ValueError("non-finite")
+        return int(val)
+    except (InvalidOperation, ValueError) as exc:
+        raise DataIntegrityError(
+            symbol,
+            trade_date,
+            f"BaoStock 字段 {field_name} 股数解析失败: {raw!r}",
+        ) from exc
 
 
 def _map_security_type(bs_type: str) -> str:
@@ -108,38 +152,56 @@ def fetch_from_baostock(
             last_exc = exc
             if attempt < max_retries:
                 time.sleep(backoff_seconds * (2**attempt))
-        except Exception as exc:
-            last_exc = TransientSourceError(f"BaoStock 拉取 {sym} ({start_str}..{end_str}) 网络/通信异常: {exc}")
+        except (OSError, TimeoutError, ConnectionError, EOFError) as exc:
+            last_exc = TransientSourceError(
+                f"BaoStock 拉取 {sym} ({start_str}..{end_str}) 网络/通信异常: {exc}"
+            )
             if attempt < max_retries:
                 time.sleep(backoff_seconds * (2**attempt))
+        except (ValueError, KeyError, TypeError, InvalidOperation) as exc:
+            raise DataIntegrityError(
+                sym,
+                None,
+                f"BaoStock 返回字段解析异常: {exc}",
+            ) from exc
 
     if isinstance(last_exc, TransientSourceError):
         raise last_exc
     raise TransientSourceError(f"BaoStock 拉取 {sym} ({start_str}..{end_str}) 失败: {last_exc}") from last_exc
 
 
-def _consume_result_rows(rs: object, query_name: str) -> list[dict[str, str]]:
-    """安全遍历 BaoStock ResultData：同时检查初始错误与分页迭代中途/结束后的 error_code。"""
-    err_code = getattr(rs, "error_code", None)
-    err_msg = str(getattr(rs, "error_msg", "") or "")
-    if err_code != "0":
-        if "频繁" in err_msg or "429" in err_msg or "403" in err_msg:
-            raise SourceRateLimitError(f"BaoStock {query_name} 触发限流: {err_code} {err_msg}")
-        raise TransientSourceError(
-            f"BaoStock {query_name} 失败: {err_code} {err_msg}"
+def _raise_if_result_error(rs: object, query_name: str, phase: str) -> None:
+    err_code = str(getattr(rs, "error_code", "") or "").strip()
+    err_msg = str(getattr(rs, "error_msg", "") or "").strip()
+    if err_code == "0":
+        return
+    combined = f"{err_code} {err_msg}".lower()
+    if (
+        err_code in ("403", "429")
+        or "频繁" in err_msg
+        or "限流" in err_msg
+        or "429" in combined
+        or "403" in combined
+        or "rate limit" in combined
+        or "too many" in combined
+    ):
+        raise SourceRateLimitError(
+            f"BaoStock {query_name} ({phase}) 触发限流: {err_code} {err_msg}"
         )
+    raise TransientSourceError(
+        f"BaoStock {query_name} ({phase}) 失败: {err_code} {err_msg}"
+    )
+
+
+def _consume_result_rows(rs: object, query_name: str) -> list[dict[str, str]]:
+    """安全遍历 BaoStock ResultData：在初始、迭代中、迭代结束统一检查 error_code/message 与限流。"""
+    _raise_if_result_error(rs, query_name, "初始响应")
     rows: list[dict[str, str]] = []
     while rs.next():  # type: ignore[attr-defined]
-        if getattr(rs, "error_code", None) != "0":
-            raise TransientSourceError(
-                f"BaoStock {query_name} 迭代中途失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
-            )
+        _raise_if_result_error(rs, query_name, "迭代中途")
         rows.append(dict(zip(rs.fields, rs.get_row_data())))  # type: ignore[attr-defined]
     # ResultData.next() 在翻页失败时会改写 error_code 并返回 False
-    if getattr(rs, "error_code", None) != "0":
-        raise TransientSourceError(
-            f"BaoStock {query_name} 翻页迭代失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
-        )
+    _raise_if_result_error(rs, query_name, "翻页迭代")
     return rows
 
 
@@ -165,7 +227,7 @@ def _fetch_once(
             sec_info = _query_security_info(sym, bs_code)
 
             # 2) 交易所交易日历
-            cal_dates = _query_trade_calendar(start_str, end_str)
+            cal_dates = _query_trade_calendar(start_str, end_str, symbol=sym)
 
             # 3) 原始不复权日线（adjustflag="3"）
             bars = _query_raw_bars(sym, bs_code, start_str, end_str)
@@ -208,19 +270,19 @@ def _query_security_info(sym: str, bs_code: str) -> SecurityInfo:
         exchange=ex,
         security_type=sec_type,
         board=board,
-        ipo_date=_parse_date(row.get("ipoDate", "")),
-        out_date=_parse_date(row.get("outDate", "")),
+        ipo_date=_parse_date(row.get("ipoDate", ""), symbol=sym, field_name="ipoDate"),
+        out_date=_parse_date(row.get("outDate", ""), symbol=sym, field_name="outDate"),
     )
 
 
-def _query_trade_calendar(start_str: str, end_str: str) -> list[date]:
+def _query_trade_calendar(start_str: str, end_str: str, *, symbol: str = "MARKET") -> list[date]:
     rs = bs.query_trade_dates(start_date=start_str, end_date=end_str)
     rows = _consume_result_rows(rs, "query_trade_dates")
 
     dates: list[date] = []
     for row in rows:
         if row.get("is_trading_day") == "1":
-            d = _parse_date(row.get("calendar_date", ""))
+            d = _parse_date(row.get("calendar_date", ""), symbol=symbol, field_name="calendar_date")
             if d is not None:
                 dates.append(d)
     return sorted(set(dates))
@@ -240,7 +302,7 @@ def _query_raw_bars(sym: str, bs_code: str, start_str: str, end_str: str) -> lis
 
     bars: list[DailyBar] = []
     for row in rows:
-        td = _parse_date(row.get("date", ""))
+        td = _parse_date(row.get("date", ""), symbol=sym, field_name="date")
         if td is None:
             continue
 
@@ -260,16 +322,16 @@ def _query_raw_bars(sym: str, bs_code: str, start_str: str, end_str: str) -> lis
             )
 
         is_st = is_st_raw == "1"
-        vol = _parse_int_shares(row.get("volume", ""))
+        vol = _parse_int_shares(row.get("volume", ""), symbol=sym, field_name="volume", trade_date=td)
         # 严格仅使用开盘前可见的 tradestatus 判断停牌，不用收盘后才齐全的全天成交量反推
         is_suspended = tradestatus == "0"
 
-        op = _parse_decimal(row.get("open", ""), Decimal("0")) or Decimal("0")
-        hi = _parse_decimal(row.get("high", ""), Decimal("0")) or Decimal("0")
-        lo = _parse_decimal(row.get("low", ""), Decimal("0")) or Decimal("0")
-        cl = _parse_decimal(row.get("close", ""), Decimal("0")) or Decimal("0")
-        pre = _parse_decimal(row.get("preclose", ""), None)
-        amt = _parse_decimal(row.get("amount", ""), Decimal("0")) or Decimal("0")
+        op = _parse_decimal(row.get("open", ""), Decimal("0"), symbol=sym, field_name="open", trade_date=td) or Decimal("0")
+        hi = _parse_decimal(row.get("high", ""), Decimal("0"), symbol=sym, field_name="high", trade_date=td) or Decimal("0")
+        lo = _parse_decimal(row.get("low", ""), Decimal("0"), symbol=sym, field_name="low", trade_date=td) or Decimal("0")
+        cl = _parse_decimal(row.get("close", ""), Decimal("0"), symbol=sym, field_name="close", trade_date=td) or Decimal("0")
+        pre = _parse_decimal(row.get("preclose", ""), None, symbol=sym, field_name="preclose", trade_date=td)
+        amt = _parse_decimal(row.get("amount", ""), Decimal("0"), symbol=sym, field_name="amount", trade_date=td) or Decimal("0")
 
         bars.append(
             DailyBar(
@@ -304,18 +366,18 @@ def _query_corp_actions(
         rs = bs.query_dividend_data(code=bs_code, year=str(year), yearType="operate")
         rows = _consume_result_rows(rs, f"query_dividend_data({year})")
         for row in rows:
-            ex_d = _parse_date(row.get("dividOperateDate", ""))
+            ex_d = _parse_date(row.get("dividOperateDate", ""), symbol=sym, field_name="dividOperateDate")
             if ex_d is None or ex_d < start_date or ex_d > end_date:
                 continue
 
             # 严禁将缺失的派息日/上市日回填为除息日：保留 None 交给正式账本校验拦截
-            rec_d = _parse_date(row.get("dividRegistDate", ""))
-            pay_d = _parse_date(row.get("dividPayDate", ""))
-            list_d = _parse_date(row.get("dividStockMarketDate", ""))
+            rec_d = _parse_date(row.get("dividRegistDate", ""), symbol=sym, field_name="dividRegistDate", trade_date=ex_d)
+            pay_d = _parse_date(row.get("dividPayDate", ""), symbol=sym, field_name="dividPayDate", trade_date=ex_d)
+            list_d = _parse_date(row.get("dividStockMarketDate", ""), symbol=sym, field_name="dividStockMarketDate", trade_date=ex_d)
 
-            cash_div = _parse_decimal(row.get("dividCashPsBeforeTax", ""), Decimal("0")) or Decimal("0")
-            bonus_ps = _parse_decimal(row.get("dividStocksPs", ""), Decimal("0")) or Decimal("0")
-            transfer_ps = _parse_decimal(row.get("dividReserveToStockPs", ""), Decimal("0")) or Decimal("0")
+            cash_div = _parse_decimal(row.get("dividCashPsBeforeTax", ""), Decimal("0"), symbol=sym, field_name="dividCashPsBeforeTax", trade_date=ex_d) or Decimal("0")
+            bonus_ps = _parse_decimal(row.get("dividStocksPs", ""), Decimal("0"), symbol=sym, field_name="dividStocksPs", trade_date=ex_d) or Decimal("0")
+            transfer_ps = _parse_decimal(row.get("dividReserveToStockPs", ""), Decimal("0"), symbol=sym, field_name="dividReserveToStockPs", trade_date=ex_d) or Decimal("0")
 
             if cash_div == 0 and bonus_ps == 0 and transfer_ps == 0:
                 continue
@@ -348,10 +410,10 @@ def _query_corp_actions(
 
     parsed_adj: list[tuple[date, Optional[Decimal]]] = []
     for row in adj_rows:
-        ex_d = _parse_date(row.get("dividOperateDate", ""))
+        ex_d = _parse_date(row.get("dividOperateDate", ""), symbol=sym, field_name="dividOperateDate")
         if ex_d is None or ex_d > end_date:
             continue
-        bf = _parse_decimal(row.get("backAdjustFactor", ""), None)
+        bf = _parse_decimal(row.get("backAdjustFactor", ""), None, symbol=sym, field_name="backAdjustFactor", trade_date=ex_d)
         parsed_adj.append((ex_d, bf))
     parsed_adj.sort(key=lambda item: item[0])
 

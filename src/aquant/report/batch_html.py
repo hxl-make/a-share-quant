@@ -12,7 +12,7 @@ from jinja2 import Environment, select_autoescape
 
 from aquant import ENGINE_VERSION
 
-BATCH_REPORT_VERSION = "0.2.0"
+BATCH_REPORT_VERSION = "0.2.1"
 
 BATCH_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -184,7 +184,7 @@ BATCH_HTML_TEMPLATE = """<!DOCTYPE html>
             <th>排名</th>
             <th>代码</th>
             <th>名称</th>
-            <th>原池名次</th>
+            <th>原榜名次 / 抽样序号</th>
             <th>分区/行业</th>
             <th>状态</th>
             <th>原因码</th>
@@ -360,12 +360,21 @@ def generate_batch_reports(
         ind = str(it.get("industry_tag") or "")
         seg_label = f"{seg}:{ind}" if (seg and ind) else (seg or ind or "-")
 
+        src_rk = it.get("source_rank")
+        smp_ord = it.get("sample_order")
+        if src_rk is not None:
+            pool_rank_label = f"热榜#{src_rk}"
+        elif smp_ord is not None:
+            pool_rank_label = f"随机#{smp_ord}"
+        else:
+            pool_rank_label = str(int(it.get("pool_rank") or 0))
+
         render_rows.append(
             {
                 "display_order": disp_order,
                 "code": str(it.get("code", "")),
                 "display_name": disp_name,
-                "pool_rank": int(it.get("pool_rank") or 0),
+                "pool_rank": pool_rank_label,
                 "segment_label": seg_label,
                 "status": status,
                 "badge_kind": status if status in ("success", "skipped", "failed") else "pending",
@@ -418,6 +427,8 @@ def generate_batch_reports(
                 "code",
                 "name",
                 "pool_rank",
+                "source_rank",
+                "sample_order",
                 "pool_source",
                 "segment",
                 "industry_tag",
@@ -461,6 +472,8 @@ def generate_batch_reports(
                     str(it.get("code", "")),
                     _safe_csv_text(disp_name),
                     str(it.get("pool_rank", "")),
+                    "" if it.get("source_rank") is None else str(it.get("source_rank")),
+                    "" if it.get("sample_order") is None else str(it.get("sample_order")),
                     _safe_csv_text(it.get("pool_item_source", "")),
                     _safe_csv_text(it.get("segment", "")),
                     _safe_csv_text(it.get("industry_tag", "")),

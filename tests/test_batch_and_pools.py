@@ -5,8 +5,11 @@ from __future__ import annotations
 import csv
 from datetime import date, timedelta
 from decimal import Decimal
+import errno
+import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import time
 from typing import Any
@@ -157,15 +160,20 @@ def test_pool_fetch_validation_empty_duplicate_limit_and_hot100_tech900(tmp_path
         {"market": 33 if i < 50 else 17, "code": f"{i:06d}" if i < 50 else f"600{i:03d}", "name": f"热股{i}", "order": i + 1}
         for i in range(100)
     ]
-    # 制造 950 只真实格式科技股（含部分与热股重叠 + 主板/科创/创业板），剔除重叠后仍 >= 900
-    sina_sw_dz = [
-        {"symbol": f"sz{i:06d}", "name": f"科技A{i}"} for i in range(10)  # 与热股前 10 重叠
-    ] + [
-        {"symbol": f"sh688{i:03d}", "name": f"科创{i}"} for i in range(500)
-    ]
-    sina_sw_jsj = [
-        {"symbol": f"sz300{i:03d}", "name": f"创业{i}"} for i in range(450)
-    ]
+    # 五个申万科技节点均返回非空真实格式成分（含与热股重叠 + 跨行业交集 + 科创/创业板），剔除重叠后 >= 900
+    sina_nodes = {
+        "sw_dz": (
+            [{"symbol": f"sz{i:06d}", "name": f"科技A{i}"} for i in range(10)]  # 与热股前 10 重叠
+            + [{"symbol": f"sh688{i:03d}", "name": f"科创{i}"} for i in range(490)]
+        ),
+        "sw_jsj": (
+            [{"symbol": "sh688000", "name": "科创0"}]  # 跨行业正常交集
+            + [{"symbol": f"sz300{i:03d}", "name": f"创业{i}"} for i in range(300)]
+        ),
+        "sw_tx": [{"symbol": f"sz300{i:03d}", "name": f"通信{i}"} for i in range(300, 400)],
+        "sw2_650500": [{"symbol": f"sz300{i:03d}", "name": f"军工电子{i}"} for i in range(400, 430)],
+        "sw2_640700": [{"symbol": f"sz300{i:03d}", "name": f"自动化{i}"} for i in range(430, 460)],
+    }
 
     def _make_combo_session():
         s = MagicMock()
@@ -173,10 +181,13 @@ def test_pool_fetch_validation_empty_duplicate_limit_and_hot100_tech900(tmp_path
             r = MagicMock(status_code=200)
             if "10jqka" in url:
                 r.json.return_value = {"status_code": 0, "data": {"stock_list": ths_list}}
-            elif "sina" in url:
+            elif "getHQNodeStockCount" in url:
+                node = (params or {}).get("node")
+                r.json.return_value = str(len(sina_nodes[node]))
+            elif "getHQNodeData" in url:
                 node = (params or {}).get("node")
                 page = int((params or {}).get("page", 1))
-                src_list = sina_sw_dz if node == "sw_dz" else (sina_sw_jsj if node == "sw_jsj" else [])
+                src_list = sina_nodes[node]
                 r.json.return_value = src_list[(page - 1) * 100 : page * 100]
             return r
         s.request.side_effect = _req
@@ -188,6 +199,13 @@ def test_pool_fetch_validation_empty_duplicate_limit_and_hot100_tech900(tmp_path
     assert len({it.code for it in p1.items}) == 1000
     assert [it.code for it in p1.items] == [it.code for it in p2.items]
     assert p1.request_params["hot_overlap_excluded"] == 10
+    assert p1.request_params["tech_definition"] == "sina-sw-hardtech-v1"
+    assert p1.request_params["sampling_algorithm"] == "py-random-sample-v1"
+    assert p1.items[0].source_rank == 1 and p1.items[0].sample_order is None
+    assert p1.items[100].source_rank is None and p1.items[100].sample_order == 1
+    assert p1.raw_response_hashes["ths_hot_day.json"] == hashlib.sha256(
+        (tmp_path / "combo1_raw" / "ths_hot_day.json").read_bytes()
+    ).hexdigest()
 
     # 篡改池文件后校验必须失败
     tampered = json.loads((tmp_path / "combo1.json").read_text(encoding="utf-8"))
@@ -669,3 +687,521 @@ def test_batch_report_sorting_escaping_and_all_skipped_exit_code(tmp_path: Path)
         end_date=date(2024, 3, 1),
     )
     assert s_skip.exit_code == 3
+
+
+def test_pool_review_fixes_rank_universe_staging_and_canonical_code(tmp_path: Path) -> None:
+    """回归覆盖 PR #7 第 5、6、7、12 项：科技母集完整性、失败刷新不覆证据、非规范代码拒绝、热榜排名校验。"""
+    # 第 12 项：同花顺 order 全为 1 或缺 order 必须拒绝
+    bad_ths_dup = [{"market": 17, "code": f"600{i:03d}", "name": f"股{i}", "order": 1} for i in range(100)]
+    sess_ths_dup = MagicMock()
+    sess_ths_dup.request.return_value = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value={"status_code": 0, "data": {"stock_list": bad_ths_dup}}),
+    )
+    with pytest.raises(PoolFetchError, match="重复源排名"):
+        fetch_and_freeze_pool("ths", 100, tmp_path / "bad_ths_dup.json", session_factory=lambda: sess_ths_dup)
+
+    bad_ths_missing = [{"market": 17, "code": f"600{i:03d}", "name": f"股{i}"} for i in range(100)]
+    sess_ths_missing = MagicMock()
+    sess_ths_missing.request.return_value = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value={"status_code": 0, "data": {"stock_list": bad_ths_missing}}),
+    )
+    with pytest.raises(PoolFetchError, match="缺少有效源排名"):
+        fetch_and_freeze_pool("ths", 100, tmp_path / "bad_ths_miss.json", session_factory=lambda: sess_ths_missing)
+
+    # 东财缺 rk 必须拒绝
+    sess_em_miss = MagicMock()
+    sess_em_miss.request.return_value = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value={"code": 0, "data": [{"sc": "SH600000"}]}),
+    )
+    with pytest.raises(PoolFetchError, match="缺少有效源排名"):
+        fetch_and_freeze_pool("eastmoney", 1, tmp_path / "bad_em_miss.json", session_factory=lambda: sess_em_miss)
+
+    # 第 5 项：科技母集缺页 / 重复页 / 空节点 / 缺字段均拒绝冻结
+    ths_list = [
+        {"market": 17, "code": f"600{i:03d}", "name": f"热股{i}", "order": i + 1}
+        for i in range(100)
+    ]
+    base_nodes = {
+        "sw_dz": [{"symbol": f"sh688{i:03d}", "name": f"电子{i}"} for i in range(500)],
+        "sw_jsj": [{"symbol": f"sz300{i:03d}", "name": f"计算机{i}"} for i in range(300)],
+        "sw_tx": [{"symbol": f"sz300{i:03d}", "name": f"通信{i}"} for i in range(300, 420)],
+        "sw2_650500": [{"symbol": f"sz300{i:03d}", "name": f"军工{i}"} for i in range(420, 480)],
+        "sw2_640700": [{"symbol": f"sz300{i:03d}", "name": f"自动化{i}"} for i in range(480, 560)],
+    }
+
+    def _run_fault_node(fault_kind: str):
+        def _fac():
+            s = MagicMock()
+            def _req(method, url, params=None, **kwargs):
+                r = MagicMock(status_code=200)
+                if "10jqka" in url:
+                    r.json.return_value = {"status_code": 0, "data": {"stock_list": ths_list}}
+                elif "getHQNodeStockCount" in url:
+                    node = (params or {}).get("node")
+                    r.json.return_value = str(len(base_nodes[node]))
+                elif "getHQNodeData" in url:
+                    node = (params or {}).get("node")
+                    page = int((params or {}).get("page", 1))
+                    if fault_kind == "dup_page" and node == "sw_dz" and page == 2:
+                        r.json.return_value = base_nodes["sw_dz"][0:100]  # 重复第 1 页
+                    elif fault_kind == "empty_node" and node == "sw_tx" and page == 1:
+                        r.json.return_value = []
+                    elif fault_kind == "missing_field" and node == "sw_tx" and page == 1:
+                        r.json.return_value = [{"symbol": "sz300300", "name": ""}] + base_nodes["sw_tx"][1:100]
+                    elif fault_kind == "truncated" and node == "sw_jsj" and page == 2:
+                        r.json.return_value = []  # 声明 300 条但只返 100 条
+                    else:
+                        r.json.return_value = base_nodes[node][(page - 1) * 100 : page * 100]
+                return r
+            s.request.side_effect = _req
+            return s
+        return _fac
+
+    with pytest.raises(PoolFetchError, match="重复或翻页回绕"):
+        fetch_and_freeze_pool("hot100_tech900", 1000, tmp_path / "f1.json", session_factory=_run_fault_node("dup_page"))
+    with pytest.raises(PoolFetchError, match="首屏返回为空"):
+        fetch_and_freeze_pool("hot100_tech900", 1000, tmp_path / "f2.json", session_factory=_run_fault_node("empty_node"))
+    with pytest.raises(PoolFetchError, match="缺字段"):
+        fetch_and_freeze_pool("hot100_tech900", 1000, tmp_path / "f3.json", session_factory=_run_fault_node("missing_field"))
+    with pytest.raises(PoolFetchError, match="声明总数"):
+        fetch_and_freeze_pool("hot100_tech900", 1000, tmp_path / "f4.json", session_factory=_run_fault_node("truncated"))
+
+    # 第 6 项：先成功保存池，再向同一 output 刷新时科技源 429 -> 旧池与旧 *_raw 证据完全不变
+    target_pool = tmp_path / "refresh_pool.json"
+    fetch_and_freeze_pool("hot100_tech900", 1000, target_pool, session_factory=_run_fault_node("ok"))
+    orig_pool_bytes = target_pool.read_bytes()
+    orig_raw_ths_bytes = (tmp_path / "refresh_pool_raw" / "ths_hot_day.json").read_bytes()
+
+    new_ths_list = [
+        {"market": 17, "code": f"601{i:03d}", "name": f"新版热股{i}", "order": i + 1}
+        for i in range(100)
+    ]
+
+    def _fail_429_fac():
+        s = MagicMock()
+        def _req(method, url, params=None, **kwargs):
+            if "10jqka" in url:
+                return MagicMock(status_code=200, json=MagicMock(return_value={"status_code": 0, "data": {"stock_list": new_ths_list}}))
+            return MagicMock(status_code=429)
+        s.request.side_effect = _req
+        return s
+
+    with pytest.raises(PoolRateLimitError):
+        fetch_and_freeze_pool("hot100_tech900", 1000, target_pool, session_factory=_fail_429_fac)
+    assert target_pool.read_bytes() == orig_pool_bytes
+    assert (tmp_path / "refresh_pool_raw" / "ths_hot_day.json").read_bytes() == orig_raw_ths_bytes
+
+    # 第 7 项：哈希正确但 code 为非规范格式 SZ300308 -> load_and_verify_pool 必须拒绝
+    raw_bad_code = {
+        "schema_version": 1,
+        "source": "ths",
+        "rank_type": "ths_test",
+        "request_params": {"source": "ths", "limit": 1},
+        "requested_limit": 1,
+        "actual_count": 1,
+        "fetched_started_at": "2026-12-11T14:00:00+08:00",
+        "fetched_finished_at": "2026-12-11T14:00:05+08:00",
+        "fetched_date_shanghai": "2026-12-11",
+        "source_asof": None,
+        "raw_response_files": [],
+        "items": [
+            {
+                "code": "SZ300308",
+                "raw_code": "SZ300308",
+                "name": "中际旭创",
+                "rank": 1,
+                "source": "ths",
+                "fetched_at": "2026-12-11T14:00:00+08:00",
+                "segment": "hot",
+                "industry_tag": "hot_rank",
+                "board_prefix": "CHINEXT",
+            }
+        ],
+    }
+    raw_bad_code["pool_id"] = compute_pool_id(raw_bad_code)
+    bad_code_path = tmp_path / "noncanon_code.json"
+    bad_code_path.write_text(json.dumps(raw_bad_code, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(PoolFetchError, match="非规范格式"):
+        load_and_verify_pool(bad_code_path)
+
+
+def test_runner_and_baostock_review_fixes_snapshot_parse_ratelimit_and_io(tmp_path: Path) -> None:
+    """回归覆盖 PR #7 第 1、9、10、11 项：已复用快照丢失禁重抓、字段解析归数据失败、翻页限流不重试、DuckDB/errno 全局故障。"""
+    db_path = tmp_path / "rev.duckdb"
+    bars = _make_sample_bars("600000.SH")
+    start_d, end_d = bars[0].trade_date, bars[-1].trade_date
+    cal = tuple(b.trade_date for b in bars)
+
+    # 第 1 项：已绑定的既有冻结快照（reused_snapshot=True）在库中缺失时，即使在线模式也绝不用原 ID 重抓
+    with patch("aquant.runner.fetch_from_baostock") as m_bs:
+        wres_missing_reused = run_batch_worker_item(
+            db_path=db_path,
+            symbol="600000.SH",
+            start_date=start_d,
+            end_date=end_d,
+            strategy_arg="ma_cross",
+            strategy_file=None,
+            initial_cash=Decimal("100000.00"),
+            slippage_ticks=1,
+            bound_snapshot_id="original_cached_snapshot",
+            reused_snapshot=True,
+            offline=False,
+        )
+        assert m_bs.call_count == 0
+    assert wres_missing_reused.status == "failed"
+    assert wres_missing_reused.reason_code == "failed_data"
+
+    # 对照：未提交的预分配 ID（reused_snapshot=False）在线允许采集并按该 ID 写入
+    with patch(
+        "aquant.runner.fetch_from_baostock",
+        return_value=BaoStockFetchResult(
+            SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10)),
+            tuple(bars),
+            cal,
+            (),
+        ),
+    ):
+        wres_prealloc = run_batch_worker_item(
+            db_path=db_path,
+            symbol="600000.SH",
+            start_date=start_d,
+            end_date=end_d,
+            strategy_arg="ma_cross",
+            strategy_file=None,
+            initial_cash=Decimal("100000.00"),
+            slippage_ticks=1,
+            bound_snapshot_id="prealloc_snap_001",
+            reused_snapshot=False,
+            offline=False,
+        )
+    assert wres_prealloc.status == "success"
+    assert wres_prealloc.snapshot_id == "prealloc_snap_001"
+
+    # 第 9 项：query_trade_dates 返回非法日期 '2025-13-01' -> 立即 DataIntegrityError，0 重试
+    class _FakeLogin:
+        error_code = "0"
+        error_msg = ""
+
+    class _FakeCalBadDate:
+        error_code = "0"
+        error_msg = ""
+        fields = ["calendar_date", "is_trading_day"]
+
+        def __init__(self):
+            self._idx = 0
+            self._rows = [["2025-13-01", "1"]]
+
+        def next(self):
+            if self._idx < len(self._rows):
+                self._cur = self._rows[self._idx]
+                self._idx += 1
+                return True
+            return False
+
+        def get_row_data(self):
+            return self._cur
+
+    class _FakeBasicOk:
+        error_code = "0"
+        error_msg = ""
+        fields = ["code", "code_name", "ipoDate", "outDate", "type", "status"]
+
+        def __init__(self):
+            self._done = False
+
+        def next(self):
+            if not self._done:
+                self._done = True
+                return True
+            return False
+
+        def get_row_data(self):
+            return ["sh.600000", "浦发银行", "1999-11-10", "", "1", "1"]
+
+    with (
+        patch("aquant.data.baostock_src.bs.login", return_value=_FakeLogin()) as m_login,
+        patch("aquant.data.baostock_src.bs.logout"),
+        patch("aquant.data.baostock_src.bs.query_stock_basic", return_value=_FakeBasicOk()),
+        patch("aquant.data.baostock_src.bs.query_trade_dates", return_value=_FakeCalBadDate()),
+        patch("aquant.data.baostock_src.time.sleep") as m_sleep,
+    ):
+        with pytest.raises(DataIntegrityError, match="calendar_date"):
+            fetch_from_baostock("600000.SH", date(2025, 1, 1), date(2025, 1, 31))
+        assert m_login.call_count == 1
+        assert m_sleep.call_count == 0
+
+    # 第 10 项：ResultData.next() 翻页后变为 429/请求频繁 -> 立即 SourceRateLimitError，0 重试
+    class _FakePaginateRateLimit:
+        error_code = "0"
+        error_msg = ""
+        fields = ["calendar_date", "is_trading_day"]
+
+        def next(self):
+            self.error_code = "429"
+            self.error_msg = "请求频繁"
+            return False
+
+        def get_row_data(self):
+            return []
+
+    with (
+        patch("aquant.data.baostock_src.bs.login", return_value=_FakeLogin()) as m_login2,
+        patch("aquant.data.baostock_src.bs.logout"),
+        patch("aquant.data.baostock_src.bs.query_stock_basic", return_value=_FakeBasicOk()),
+        patch("aquant.data.baostock_src.bs.query_trade_dates", return_value=_FakePaginateRateLimit()),
+        patch("aquant.data.baostock_src.time.sleep") as m_sleep2,
+    ):
+        with pytest.raises(SourceRateLimitError, match="429"):
+            fetch_from_baostock("600000.SH", date(2025, 1, 1), date(2025, 1, 31))
+        assert m_login2.call_count == 1
+        assert m_sleep2.call_count == 0
+
+    # 第 11 项：duckdb.IOException（不含 duckdb/disk/out of space 字样）与 errno.ENOSPC -> global_fatal
+    with patch("aquant.runner.DataStore.has_snapshot", side_effect=duckdb.IOException("IO Error: Failed to write to file probe.data: No space left on device")):
+        w_db_fatal = run_batch_worker_item(
+            db_path=db_path,
+            symbol="600000.SH",
+            start_date=start_d,
+            end_date=end_d,
+            strategy_arg="ma_cross",
+            strategy_file=None,
+            initial_cash=Decimal("100000.00"),
+            slippage_ticks=1,
+            bound_snapshot_id="prealloc_snap_001",
+            reused_snapshot=True,
+            offline=True,
+        )
+    assert w_db_fatal.status == "global_fatal"
+    assert w_db_fatal.reason_code == "global_fatal_db"
+
+    with patch("aquant.runner.DataStore.has_snapshot", side_effect=OSError(errno.ENOSPC, "write failed")):
+        w_os_fatal = run_batch_worker_item(
+            db_path=db_path,
+            symbol="600000.SH",
+            start_date=start_d,
+            end_date=end_d,
+            strategy_arg="ma_cross",
+            strategy_file=None,
+            initial_cash=Decimal("100000.00"),
+            slippage_ticks=1,
+            bound_snapshot_id="prealloc_snap_001",
+            reused_snapshot=True,
+            offline=True,
+        )
+    assert w_os_fatal.status == "global_fatal"
+    assert w_os_fatal.reason_code == "global_fatal_io"
+
+
+def test_batch_review_fixes_retry_binding_replay_diff_cli_resume_and_lock_init(tmp_path: Path) -> None:
+    """回归覆盖 PR #7 第 2、3、4、8 项：超时重试保原绑定、竞争初始化锁、replay 差异拒发布、CLI resume 拒冲突参数。"""
+    db_path = tmp_path / "batch_rev.duckdb"
+    bars = _make_sample_bars("600000.SH", trend="up_cross")
+    start_d, end_d = bars[0].trade_date, bars[-1].trade_date
+    cal = tuple(b.trade_date for b in bars)
+
+    DataStore(db_path).write_snapshot(
+        symbol="600000.SH",
+        start_date=start_d,
+        end_date=end_d,
+        bars=bars,
+        trading_calendar=cal,
+        corp_actions=(),
+        security_info=SecurityInfo("600000.SH", "浦发旧快照", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10)),
+        primary_source="baostock",
+        snapshot_id="bound_before_timeout",
+    )
+
+    pool_path = tmp_path / "pool_rev.json"
+    _write_test_pool(
+        pool_path,
+        [PoolItem("600000.SH", "600000", "浦发银行", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1)],
+    )
+
+    # 第 2 项：首次超时留下 bound_before_timeout；随后库里新增不同内容的快照；--retry-failed 必须沿用原绑定
+    def _timeout_worker(**kwargs):
+        return WorkerItemResult(
+            code=kwargs["symbol"],
+            status="failed",
+            reason_code="failed_timeout",
+            reason_detail="timeout",
+        )
+
+    run_dir = tmp_path / "run_retry"
+    s_to = run_batch(
+        run_dir=run_dir,
+        db_path=db_path,
+        pool_path=pool_path,
+        start_date=start_d,
+        end_date=end_d,
+        request_interval=0.0,
+        worker_runner=_timeout_worker,
+    )
+    assert s_to.exit_code == 3
+    item_p = run_dir / "items" / "0001_600000_SH.json"
+    assert json.loads(item_p.read_text(encoding="utf-8"))["bound_snapshot_id"] == "bound_before_timeout"
+
+    # 插入更新的不同内容快照
+    bars_newer = _make_sample_bars("600000.SH", start_price="12.00", trend="flat")
+    DataStore(db_path).write_snapshot(
+        symbol="600000.SH",
+        start_date=start_d,
+        end_date=end_d,
+        bars=bars_newer,
+        trading_calendar=tuple(b.trade_date for b in bars_newer),
+        corp_actions=(),
+        security_info=SecurityInfo("600000.SH", "浦发新快照", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10)),
+        primary_source="baostock",
+        snapshot_id="new_snapshot_inserted_later",
+    )
+
+    s_ok = run_batch(
+        run_dir=run_dir,
+        resume=True,
+        retry_failed=True,
+        offline=True,
+        request_interval=0.0,
+    )
+    assert s_ok.exit_code == 0
+    item_after = json.loads(item_p.read_text(encoding="utf-8"))
+    assert item_after["snapshot_id"] == "bound_before_timeout"
+    assert item_after["security_name"] == "浦发旧快照"
+
+    # 第 8 项：CLI --resume 传入冲突参数必须返回退出码 2
+    rc_bad_cli = cli_main(
+        [
+            "batch",
+            "--resume",
+            str(run_dir),
+            "--pool",
+            str(tmp_path / "does_not_exist.json"),
+            "--strategy",
+            "does_not_exist",
+            "--start",
+            "2099-01-01",
+            "--cash",
+            "1",
+        ]
+    )
+    assert rc_bad_cli == 2
+
+    # 第 4 项：replay 结果漂移时必须报错 BatchReplayError 且不覆盖原 summary.html / summary.csv
+    orig_html_bytes = (run_dir / "summary.html").read_bytes()
+    orig_csv_bytes = (run_dir / "summary.csv").read_bytes()
+
+    def _drifted_replay_worker(**kwargs):
+        res = run_batch_worker_item(
+            db_path=kwargs["db_path"],
+            symbol=kwargs["symbol"],
+            start_date=kwargs["start_date"],
+            end_date=kwargs["end_date"],
+            strategy_arg=kwargs["strategy_arg"],
+            strategy_file=kwargs["strategy_file"],
+            initial_cash=kwargs["initial_cash"],
+            slippage_ticks=kwargs["slippage_ticks"],
+            bound_snapshot_id=kwargs["bound_snapshot_id"],
+            reused_snapshot=True,
+            offline=True,
+        )
+        return WorkerItemResult(**{**res.to_dict(), "net_return": 0.999999})
+
+    with pytest.raises(BatchReplayError, match="不一致"):
+        replay_batch(run_dir=run_dir, output_dir=None, worker_runner=_drifted_replay_worker)
+    assert (run_dir / "summary.html").read_bytes() == orig_html_bytes
+    assert (run_dir / "summary.csv").read_bytes() == orig_csv_bytes
+
+    # 第 3 项：竞争启动同一 run-dir 时，已持锁的目录绝不能被另一进程覆盖 pool_frozen.json
+    race_dir = tmp_path / "race_run"
+    pool_a = tmp_path / "pool_a.json"
+    pool_b = tmp_path / "pool_b.json"
+    _write_test_pool(
+        pool_a,
+        [PoolItem("600000.SH", "600000", "浦发A", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1)],
+    )
+    _write_test_pool(
+        pool_b,
+        [PoolItem("600036.SH", "600036", "招行B", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1)],
+    )
+
+    # 启动子进程在持锁前先占住 race_dir/.batch.lock，验证并发进程 B 直接报退出码 2 且不写 pool_frozen.json
+    race_dir.mkdir(parents=True, exist_ok=True)
+    proc_holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import time\n"
+                "from pathlib import Path\n"
+                "from aquant.batch import _exclusive_file_lock\n"
+                f"p = Path(r'{race_dir / '.batch.lock'}')\n"
+                "with _exclusive_file_lock(p):\n"
+                "    time.sleep(5)\n"
+            ),
+        ]
+    )
+    try:
+        # 等待子进程拿到 OS 锁
+        deadline = time.monotonic() + 5.0
+        locked_by_holder = False
+        while time.monotonic() < deadline:
+            assert proc_holder.poll() is None
+            try:
+                with _exclusive_file_lock(race_dir / ".batch.lock"):
+                    pass
+                time.sleep(0.05)
+            except BatchLockError:
+                locked_by_holder = True
+                break
+        assert locked_by_holder
+
+        proc_b = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "aquant",
+                "--db",
+                str(db_path),
+                "batch",
+                "--pool",
+                str(pool_b),
+                "--start",
+                start_d.isoformat(),
+                "--end",
+                end_d.isoformat(),
+                "--run-dir",
+                str(race_dir),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_b.returncode == 2
+        assert not (race_dir / "pool_frozen.json").exists()
+        assert not (race_dir / "manifest.json").exists()
+    finally:
+        proc_holder.kill()
+        proc_holder.wait()
+
+    # 释放锁后正常以 pool_a 初始化并跑通，再以 pool_b 尝试同目录也必须拒绝且不覆盖 pool_frozen.json
+    s_a = run_batch(
+        run_dir=race_dir,
+        db_path=db_path,
+        pool_path=pool_a,
+        start_date=start_d,
+        end_date=end_d,
+        offline=True,
+        request_interval=0.0,
+    )
+    assert s_a.exit_code == 0
+    frozen_a_bytes = (race_dir / "pool_frozen.json").read_bytes()
+    with pytest.raises(BatchConfigError):
+        run_batch(
+            run_dir=race_dir,
+            db_path=db_path,
+            pool_path=pool_b,
+            start_date=start_d,
+            end_date=end_d,
+            offline=True,
+        )
+    assert (race_dir / "pool_frozen.json").read_bytes() == frozen_a_bytes

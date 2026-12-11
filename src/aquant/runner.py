@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
+import errno
 from pathlib import Path
 from typing import Any, Optional
+
+import duckdb
 
 from aquant import ENGINE_VERSION
 from aquant.config import (
@@ -248,6 +251,36 @@ def _classify_unsupported_reason(reason: str) -> str:
     return "skipped_scope"
 
 
+_GLOBAL_IO_ERRNOS = {
+    errno.ENOSPC,
+    errno.EACCES,
+    errno.EPERM,
+    errno.EROFS,
+    errno.EIO,
+    errno.EBUSY,
+    errno.EMFILE,
+    errno.ENFILE,
+}
+if hasattr(errno, "EDQUOT"):
+    _GLOBAL_IO_ERRNOS.add(errno.EDQUOT)
+
+_GLOBAL_IO_WINERRORS = {5, 32, 33, 112}
+
+
+def _is_global_io_oserror(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if exc.errno in _GLOBAL_IO_ERRNOS:
+        return True
+    if getattr(exc, "winerror", None) in _GLOBAL_IO_WINERRORS:
+        return True
+    msg = str(exc).lower()
+    return any(
+        kw in msg
+        for kw in ("no space", "permission", "locked", "disk full", "read-only", "out of space")
+    )
+
+
 def run_batch_worker_item(
     *,
     db_path: str | Path,
@@ -292,10 +325,69 @@ def run_batch_worker_item(
         bundle: Optional[SnapshotBundle] = None
         did_reuse = reused_snapshot
 
-        if bound_snapshot_id and store.has_snapshot(bound_snapshot_id):
-            # 恢复或已绑定场景：严格加载精确绑定的 snapshot_id，绝不改用最新快照
-            bundle = store.load_snapshot(bound_snapshot_id)
-            did_reuse = True if reused_snapshot else False
+        if bound_snapshot_id:
+            if store.has_snapshot(bound_snapshot_id):
+                # 恢复或已绑定场景：严格加载精确绑定的 snapshot_id，绝不改用最新快照
+                bundle = store.load_snapshot(bound_snapshot_id)
+                did_reuse = bool(reused_snapshot)
+            elif reused_snapshot:
+                # 已存在的冻结快照在库中缺失，绝不用原 ID 重新抓数覆盖冻结输入
+                raise DataIntegrityError(
+                    sym,
+                    None,
+                    f"已绑定的冻结快照 {bound_snapshot_id} 在数据库中缺失，拒绝重新抓取并替换原冻结输入。",
+                )
+            elif offline:
+                raise DataIntegrityError(
+                    sym,
+                    None,
+                    f"离线模式缺少绑定快照 {bound_snapshot_id}（不能用其他快照静默替代）。",
+                )
+            else:
+                # 仅尚未提交的预分配 ID（reused_snapshot=False）允许继续在线采集并按该 ID 写入
+                bs_res = fetch_from_baostock(
+                    sym,
+                    start_date,
+                    end_date,
+                    socket_timeout=socket_timeout,
+                )
+                skip_info = classify_lifecycle_skip(
+                    sym,
+                    start_date,
+                    end_date,
+                    bs_res.security_info,
+                    bs_res.bars,
+                    bs_res.trading_calendar,
+                )
+                if skip_info is not None:
+                    rc_code, rc_detail = skip_info
+                    return WorkerItemResult(
+                        code=sym,
+                        status="skipped",
+                        reason_code=rc_code,
+                        reason_detail=rc_detail,
+                        security_name=bs_res.security_info.name if bs_res.security_info else "",
+                        strategy_name=strategy.name,
+                    )
+
+                meta = store.write_snapshot(
+                    symbol=sym,
+                    start_date=start_date,
+                    end_date=end_date,
+                    bars=bs_res.bars,
+                    trading_calendar=bs_res.trading_calendar,
+                    corp_actions=bs_res.corp_actions,
+                    security_info=bs_res.security_info,
+                    primary_source="baostock",
+                    fallback_used=False,
+                    degraded_notes=bs_res.warnings,
+                    snapshot_id=bound_snapshot_id,
+                    has_independent_calendar=True,
+                    has_corp_actions=True,
+                    has_security_status=True,
+                )
+                bundle = store.load_snapshot(meta.snapshot_id)
+                did_reuse = False
         else:
             if offline:
                 if bound_snapshot_id:
@@ -456,15 +548,22 @@ def run_batch_worker_item(
             reason_detail=str(exc),
             strategy_name=strategy.name,
         )
+    except duckdb.Error as exc:
+        return WorkerItemResult(
+            code=sym,
+            status="global_fatal",
+            reason_code="global_fatal_db",
+            reason_detail=f"数据库全局异常 ({type(exc).__name__}): {exc}",
+            strategy_name=strategy.name,
+        )
     except OSError as exc:
-        # 区分磁盘满 / DB 无法安全读写等全局故障 vs 普通异常
-        err_text = str(exc)
-        if "No space" in err_text or "Permission" in err_text or "locked" in err_text.lower():
+        # 依据系统 errno / 权限异常类型识别本地存储全局故障
+        if _is_global_io_oserror(exc):
             return WorkerItemResult(
                 code=sym,
                 status="global_fatal",
                 reason_code="global_fatal_io",
-                reason_detail=f"本地存储或数据库不可安全访问: {exc}",
+                reason_detail=f"本地存储或数据库不可安全访问 (errno={exc.errno}): {exc}",
                 strategy_name=strategy.name,
             )
         return WorkerItemResult(
@@ -476,7 +575,8 @@ def run_batch_worker_item(
         )
     except Exception as exc:
         msg = str(exc)
-        if "duckdb" in msg.lower() or "disk" in msg.lower() or "out of space" in msg.lower():
+        low = msg.lower()
+        if "duckdb" in low or "disk" in low or "out of space" in low or "no space left" in low:
             return WorkerItemResult(
                 code=sym,
                 status="global_fatal",

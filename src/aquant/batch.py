@@ -15,6 +15,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Iterator, Optional
 import uuid
@@ -108,15 +109,19 @@ def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
         f.close()
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    content = json.dumps(data, ensure_ascii=False, indent=2)
-    with tmp.open("w", encoding="utf-8", newline="\n") as f:
-        f.write(content)
+    with tmp.open("wb") as f:
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    content = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    _atomic_write_bytes(path, content)
 
 
 def _sha256_file(path: Path) -> str:
@@ -235,6 +240,8 @@ def _default_item_record(item: PoolItem, pool_source: str) -> dict[str, Any]:
         "pool_name": item.name,
         "security_name": item.name if item.name != "名称未知" else "",
         "pool_rank": item.rank,
+        "source_rank": item.source_rank,
+        "sample_order": item.sample_order,
         "pool_item_source": item.source or pool_source,
         "segment": item.segment,
         "industry_tag": item.industry_tag,
@@ -458,46 +465,16 @@ def run_batch(
             for x in (pool_path, start_date, end_date, strategy_arg, strategy_file, initial_cash, slippage_ticks)
         ):
             raise BatchConfigError("--resume 不允许同时传入与原批次冲突的新 --pool / --start / --end / --strategy / --cash / --slippage-ticks 参数。")
-        if not manifest_path.exists() or not frozen_pool_path.exists():
+        if not rdir.exists() or not manifest_path.exists() or not frozen_pool_path.exists():
             raise BatchConfigError(f"--resume 目录缺少 manifest.json 或 pool_frozen.json: {rdir}")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        norm_db = Path(manifest["db_path"]).resolve()
-        if db_path is not None and Path(db_path).resolve() != norm_db:
-            raise BatchConfigError(
-                f"--resume 传入的 --db ({Path(db_path).resolve()}) 与原批次记录 ({norm_db}) 不一致。"
-            )
-        pool = load_and_verify_pool(frozen_pool_path)
-        start_d = date.fromisoformat(manifest["start_date"])
-        end_d = date.fromisoformat(manifest["end_date"])
-        cash_d = Decimal(str(manifest["initial_cash"]))
-        slip_i = int(manifest["slippage_ticks"])
-        strat_arg = manifest.get("strategy_arg")
-        strat_file = manifest.get("strategy_file")
-
-        strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(strat_arg, strat_file)
-        cur_fp, _ = compute_compatibility_fingerprint(
-            pool_id=pool.pool_id,
-            start_date=start_d,
-            end_date=end_d,
-            initial_cash=cash_d,
-            slippage_ticks=slip_i,
-            strategy_name=strat_name,
-            strategy_params=strat_params,
-            strategy_source_hash=strat_hash,
-        )
-        if cur_fp != manifest["fingerprint"]:
-            raise BatchConfigError(
-                "代码、策略参数、依赖版本或股票池指纹与原运行不一致，拒绝续跑混合结果；请新建 --run-dir 运行。"
-            )
     else:
         if pool_path is None or start_date is None or end_date is None:
             raise BatchConfigError("初次运行 batch 必须提供 --pool、--start 与 --end。")
         if start_date > end_date:
             raise BatchConfigError(f"开始日期 ({start_date}) 不能晚于结束日期 ({end_date})。")
-        if rdir.exists() and manifest_path.exists():
-            raise BatchConfigError(f"运行目录已存在批次记录 {manifest_path}；如需续跑请使用 --resume {rdir}。")
 
         pool = load_and_verify_pool(pool_path)
+        pool_raw_bytes = Path(pool_path).read_bytes()
         norm_db = Path(db_path or "data/aquant.duckdb").resolve()
         start_d = start_date
         end_d = end_date
@@ -519,37 +496,7 @@ def run_batch(
             strategy_params=strat_params,
             strategy_source_hash=strat_hash,
         )
-        rdir.mkdir(parents=True, exist_ok=True)
-        frozen_pool_path.write_text(
-            json.dumps(pool.to_dict(include_pool_id=True), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        git_info = _git_trace_info(Path(__file__).resolve().parents[2])
-        manifest = {
-            "schema_version": 1,
-            "run_id": uuid.uuid4().hex[:12],
-            "pool_id": pool.pool_id,
-            "db_path": str(norm_db),
-            "start_date": start_d.isoformat(),
-            "end_date": end_d.isoformat(),
-            "initial_cash": str(cash_d),
-            "slippage_ticks": slip_i,
-            "strategy_arg": strat_arg,
-            "strategy_file": strat_file,
-            "resolved_strategy_file": resolved_strat_file,
-            "strategy_name": strat_name,
-            "strategy_params": strat_params,
-            "engine_version": ENGINE_VERSION,
-            "fingerprint": cur_fp,
-            "fingerprint_detail": fp_detail,
-            "git_trace": git_info,
-            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "finished_at": None,
-            "status": "running",
-        }
-        _atomic_write_json(manifest_path, manifest)
 
-    db_lock_path = Path(str(norm_db) + ".batch.lock")
     run_lock_path = rdir / ".batch.lock"
 
     interrupted = {"flag": False}
@@ -560,216 +507,282 @@ def run_batch(
 
     signal.signal(signal.SIGINT, _on_sigint)
     try:
-        with _exclusive_file_lock(run_lock_path), _exclusive_file_lock(db_lock_path):
-            store = DataStore(norm_db)
-            # 若数据库已存在，在无子进程运行状态下先核验与恢复 WAL
-            if store.exists():
-                store.recover_and_verify()
+        with _exclusive_file_lock(run_lock_path):
+            if resume:
+                if not manifest_path.exists() or not frozen_pool_path.exists():
+                    raise BatchConfigError(f"--resume 目录缺少 manifest.json 或 pool_frozen.json: {rdir}")
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                norm_db = Path(manifest["db_path"]).resolve()
+                if db_path is not None and Path(db_path).resolve() != norm_db:
+                    raise BatchConfigError(
+                        f"--resume 传入的 --db ({Path(db_path).resolve()}) 与原批次记录 ({norm_db}) 不一致。"
+                    )
+                pool = load_and_verify_pool(frozen_pool_path)
+                start_d = date.fromisoformat(manifest["start_date"])
+                end_d = date.fromisoformat(manifest["end_date"])
+                cash_d = Decimal(str(manifest["initial_cash"]))
+                slip_i = int(manifest["slippage_ticks"])
+                strat_arg = manifest.get("strategy_arg")
+                strat_file = manifest.get("strategy_file")
 
-            records = _load_all_items(rdir, pool)
-            pool_dict = pool.to_dict(include_pool_id=True)
-            total = len(records)
-            batch_status = "completed"
-            consecutive_net_failures = 0
-            fetch_durations: deque[float] = deque(maxlen=20)
-            cache_durations: deque[float] = deque(maxlen=50)
-            batch_start_ts = time.monotonic()
+                strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(strat_arg, strat_file)
+                cur_fp, _ = compute_compatibility_fingerprint(
+                    pool_id=pool.pool_id,
+                    start_date=start_d,
+                    end_date=end_d,
+                    initial_cash=cash_d,
+                    slippage_ticks=slip_i,
+                    strategy_name=strat_name,
+                    strategy_params=strat_params,
+                    strategy_source_hash=strat_hash,
+                )
+                if cur_fp != manifest["fingerprint"]:
+                    raise BatchConfigError(
+                        "代码、策略参数、依赖版本或股票池指纹与原运行不一致，拒绝续跑混合结果；请新建 --run-dir 运行。"
+                    )
+            else:
+                if manifest_path.exists() or frozen_pool_path.exists():
+                    raise BatchConfigError(
+                        f"运行目录已存在批次记录 {manifest_path}；如需续跑请使用 --resume {rdir}。"
+                    )
+                _atomic_write_bytes(frozen_pool_path, pool_raw_bytes)
+                git_info = _git_trace_info(Path(__file__).resolve().parents[2])
+                manifest = {
+                    "schema_version": 1,
+                    "run_id": uuid.uuid4().hex[:12],
+                    "pool_id": pool.pool_id,
+                    "db_path": str(norm_db),
+                    "start_date": start_d.isoformat(),
+                    "end_date": end_d.isoformat(),
+                    "initial_cash": str(cash_d),
+                    "slippage_ticks": slip_i,
+                    "strategy_arg": strat_arg,
+                    "strategy_file": strat_file,
+                    "resolved_strategy_file": resolved_strat_file,
+                    "strategy_name": strat_name,
+                    "strategy_params": strat_params,
+                    "engine_version": ENGINE_VERSION,
+                    "fingerprint": cur_fp,
+                    "fingerprint_detail": fp_detail,
+                    "git_trace": git_info,
+                    "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "finished_at": None,
+                    "status": "running",
+                }
+                _atomic_write_json(manifest_path, manifest)
 
-            for idx, rec in enumerate(records):
-                if interrupted["flag"]:
-                    batch_status = "interrupted"
-                    break
+            db_lock_path = Path(str(norm_db) + ".batch.lock")
+            with _exclusive_file_lock(db_lock_path):
+                store = DataStore(norm_db)
+                # 若数据库已存在，在无子进程运行状态下先核验与恢复 WAL
+                if store.exists():
+                    store.recover_and_verify()
 
-                cur_status = rec["status"]
-                if cur_status == "success" or cur_status == "skipped":
-                    continue
-                if cur_status == "failed" and not retry_failed:
-                    continue
+                records = _load_all_items(rdir, pool)
+                pool_dict = pool.to_dict(include_pool_id=True)
+                total = len(records)
+                batch_status = "completed"
+                consecutive_net_failures = 0
+                fetch_durations: deque[float] = deque(maxlen=20)
+                cache_durations: deque[float] = deque(maxlen=50)
+                batch_start_ts = time.monotonic()
 
-                code = rec["code"]
-                item_file = _item_path(rdir, int(rec["pool_rank"]), code)
+                for idx, rec in enumerate(records):
+                    if interrupted["flag"]:
+                        batch_status = "interrupted"
+                        break
 
-                # 前缀初筛非主板：无需进入 DuckDB / BaoStock 子进程，直接标记 skipped
-                ex, inferred_board = classify_symbol_prefix(code)
-                if ex not in ("SH", "SZ") or inferred_board != "MAINBOARD":
+                    cur_status = rec["status"]
+                    if cur_status == "success" or cur_status == "skipped":
+                        continue
+                    if cur_status == "failed" and not retry_failed:
+                        continue
+
+                    code = rec["code"]
+                    item_file = _item_path(rdir, int(rec["pool_rank"]), code)
+
+                    # 前缀初筛非主板：无需进入 DuckDB / BaoStock 子进程，直接标记 skipped
+                    ex, inferred_board = classify_symbol_prefix(code)
+                    if ex not in ("SH", "SZ") or inferred_board != "MAINBOARD":
+                        rec.update(
+                            {
+                                "status": "skipped",
+                                "reason_code": "skipped_scope",
+                                "reason_detail": f"代码前缀初筛非沪深主板（{ex}/{inferred_board}）",
+                            }
+                        )
+                        _atomic_write_json(item_file, rec)
+                        done_cnt = sum(1 for r in records if r["status"] in ("success", "skipped", "failed"))
+                        if done_cnt % 50 == 0 or done_cnt == total:
+                            _log_progress(
+                                log_path, records, idx, total, code, "skipped", batch_start_ts, fetch_durations, cache_durations
+                            )
+                        continue
+
+                    # 崩溃恢复与重试绑定快照 ID 逻辑：
+                    # 凡已有 bound_snapshot_id 或已提交 snapshot_id 的条目（含 running 崩溃、failed_timeout 重试等），
+                    # 一律沿用原绑定 ID，绝不因失败重试而暗中切换成库里新增的最新快照！
+                    existing_bound = str(rec.get("bound_snapshot_id") or "").strip()
+                    existing_committed = str(rec.get("snapshot_id") or "").strip()
+                    if existing_bound or existing_committed:
+                        bound_id = existing_bound or existing_committed
+                        reused = bool(rec.get("reused_snapshot", False)) or bool(existing_committed)
+                    else:
+                        cached = (
+                            None
+                            if refresh
+                            else store.find_latest_snapshot(
+                                code, start_date=start_d, end_date=end_d, require_valid=True
+                            )
+                        )
+                        if cached is not None:
+                            bound_id = cached.snapshot_id
+                            reused = True
+                        elif not offline:
+                            ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                            bound_id = f"snap_{code.replace('.', '_')}_{ts_tag}_{uuid.uuid4().hex[:6]}"
+                            reused = False
+                        else:
+                            bound_id = ""
+                            reused = False
+
+                    rec["status"] = "running"
+                    rec["reason_code"] = "running"
+                    rec["bound_snapshot_id"] = bound_id
+                    rec["reused_snapshot"] = reused
+                    _atomic_write_json(item_file, rec)
+
+                    t0 = time.monotonic()
+                    tmp_res_file = rdir / "tmp_worker_result.json"
+                    wres = worker_runner(
+                        db_path=norm_db,
+                        symbol=code,
+                        start_date=start_d,
+                        end_date=end_d,
+                        strategy_arg=strat_arg,
+                        strategy_file=strat_file,
+                        initial_cash=cash_d,
+                        slippage_ticks=slip_i,
+                        bound_snapshot_id=bound_id or None,
+                        reused_snapshot=reused,
+                        offline=offline,
+                        write_detail_reports=write_detail_reports,
+                        detail_output_dir=(rdir / "details") if write_detail_reports else None,
+                        result_file=tmp_res_file,
+                        timeout_seconds=timeout_seconds,
+                        socket_timeout=socket_timeout,
+                    )
+                    dt = time.monotonic() - t0
+                    if tmp_res_file.exists():
+                        try:
+                            tmp_res_file.unlink()
+                        except OSError:
+                            pass
+
+                    # 若子进程超时或异常崩溃，在子进程已完全退出后立即恢复 WAL 并核验库安全
+                    if wres.reason_code == "failed_timeout" or (
+                        wres.status == "failed" and "子进程异常退出" in wres.reason_detail
+                    ):
+                        if store.exists():
+                            store.recover_and_verify()
+
+                    if wres.status == "global_fatal":
+                        rec["status"] = "pending"
+                        rec["reason_code"] = "pending"
+                        _atomic_write_json(item_file, rec)
+                        _log_line(log_path, f"[全局故障] {code}: {wres.reason_detail}")
+                        batch_status = "global_fatal"
+                        break
+
+                    if wres.status == "rate_limited":
+                        rec["status"] = "pending"
+                        rec["reason_code"] = "pending"
+                        _atomic_write_json(item_file, rec)
+                        _log_line(log_path, f"[限流暂停] {code}: {wres.reason_detail}（未完成项保留 pending 待恢复）")
+                        batch_status = "paused"
+                        break
+
                     rec.update(
                         {
-                            "status": "skipped",
-                            "reason_code": "skipped_scope",
-                            "reason_detail": f"代码前缀初筛非沪深主板（{ex}/{inferred_board}）",
+                            "status": wres.status,
+                            "reason_code": wres.reason_code,
+                            "reason_detail": wres.reason_detail,
+                            "security_name": wres.security_name or rec.get("security_name", ""),
+                            "snapshot_id": wres.snapshot_id,
+                            "snapshot_source": wres.snapshot_source,
+                            "snapshot_created_at": wres.snapshot_created_at,
+                            "snapshot_cutoff_date": wres.snapshot_cutoff_date,
+                            "reused_snapshot": wres.reused_snapshot,
+                            "net_return": wres.net_return,
+                            "annualized_return": wres.annualized_return,
+                            "max_drawdown": wres.max_drawdown,
+                            "sharpe_ratio": wres.sharpe_ratio,
+                            "win_rate": wres.win_rate,
+                            "trade_count": wres.trade_count,
+                            "buy_count": wres.buy_count,
+                            "sell_count": wres.sell_count,
+                            "rejection_count": wres.rejection_count,
+                            "total_fees": wres.total_fees,
+                            "final_equity": wres.final_equity,
+                            "trading_days": wres.trading_days,
+                            "closed_trade_count": wres.closed_trade_count,
                         }
                     )
                     _atomic_write_json(item_file, rec)
-                    done_cnt = sum(1 for r in records if r["status"] in ("success", "skipped", "failed"))
-                    if done_cnt % 50 == 0 or done_cnt == total:
-                        _log_progress(
-                            log_path, records, idx, total, code, "skipped", batch_start_ts, fetch_durations, cache_durations
-                        )
-                    continue
 
-                # 崩溃恢复绑定快照 ID 逻辑：
-                # - 若上次在 running 崩溃且已有 bound_snapshot_id，严格继续使用该 ID；
-                # - 否则若允许复用且本地已有完整 VALID 快照，绑定该 ID；
-                # - 否则联网模式先预分配并持久化 bound_snapshot_id，再启动子进程！
-                if cur_status == "running" and rec.get("bound_snapshot_id"):
-                    bound_id = str(rec["bound_snapshot_id"])
-                    reused = bool(rec.get("reused_snapshot", False))
-                else:
-                    cached = (
-                        None
-                        if refresh
-                        else store.find_latest_snapshot(
-                            code, start_date=start_d, end_date=end_d, require_valid=True
-                        )
-                    )
-                    if cached is not None:
-                        bound_id = cached.snapshot_id
-                        reused = True
-                    elif not offline:
-                        ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                        bound_id = f"snap_{code.replace('.', '_')}_{ts_tag}_{uuid.uuid4().hex[:6]}"
-                        reused = False
+                    if wres.reused_snapshot or offline:
+                        cache_durations.append(dt)
                     else:
-                        bound_id = ""
-                        reused = False
+                        fetch_durations.append(dt)
 
-                rec["status"] = "running"
-                rec["reason_code"] = "running"
-                rec["bound_snapshot_id"] = bound_id
-                rec["reused_snapshot"] = reused
-                _atomic_write_json(item_file, rec)
+                    _log_progress(
+                        log_path, records, idx, total, code, wres.status, batch_start_ts, fetch_durations, cache_durations
+                    )
 
-                t0 = time.monotonic()
-                tmp_res_file = rdir / "tmp_worker_result.json"
-                wres = worker_runner(
-                    db_path=norm_db,
-                    symbol=code,
-                    start_date=start_d,
-                    end_date=end_d,
-                    strategy_arg=strat_arg,
-                    strategy_file=strat_file,
-                    initial_cash=cash_d,
-                    slippage_ticks=slip_i,
-                    bound_snapshot_id=bound_id or None,
-                    reused_snapshot=reused,
-                    offline=offline,
-                    write_detail_reports=write_detail_reports,
-                    detail_output_dir=(rdir / "details") if write_detail_reports else None,
-                    result_file=tmp_res_file,
-                    timeout_seconds=timeout_seconds,
-                    socket_timeout=socket_timeout,
-                )
-                dt = time.monotonic() - t0
-                if tmp_res_file.exists():
-                    try:
-                        tmp_res_file.unlink()
-                    except OSError:
-                        pass
+                    if wres.status == "failed" and wres.reason_code == "failed_network":
+                        consecutive_net_failures += 1
+                        if consecutive_net_failures >= max_consecutive_network_failures:
+                            _log_line(
+                                log_path,
+                                f"[连续网络故障暂停] 连续 {consecutive_net_failures} 只标的遭遇网络故障，"
+                                "已暂停剩余标的（保留 pending，可通过 --resume 续跑）。",
+                            )
+                            batch_status = "paused"
+                            break
+                    else:
+                        consecutive_net_failures = 0
 
-                # 若子进程超时或异常崩溃，在子进程已完全退出后立即恢复 WAL 并核验库安全
-                if wres.reason_code == "failed_timeout" or (
-                    wres.status == "failed" and "子进程异常退出" in wres.reason_detail
-                ):
-                    if store.exists():
-                        store.recover_and_verify()
+                    if not offline and not reused and request_interval > 0:
+                        time.sleep(request_interval)
 
-                if wres.status == "global_fatal":
-                    rec["status"] = "pending"
-                    rec["reason_code"] = "pending"
-                    _atomic_write_json(item_file, rec)
-                    _log_line(log_path, f"[全局故障] {code}: {wres.reason_detail}")
-                    batch_status = "global_fatal"
-                    break
-
-                if wres.status == "rate_limited":
-                    rec["status"] = "pending"
-                    rec["reason_code"] = "pending"
-                    _atomic_write_json(item_file, rec)
-                    _log_line(log_path, f"[限流暂停] {code}: {wres.reason_detail}（未完成项保留 pending 待恢复）")
-                    batch_status = "paused"
-                    break
-
-                rec.update(
-                    {
-                        "status": wres.status,
-                        "reason_code": wres.reason_code,
-                        "reason_detail": wres.reason_detail,
-                        "security_name": wres.security_name or rec.get("security_name", ""),
-                        "snapshot_id": wres.snapshot_id,
-                        "snapshot_source": wres.snapshot_source,
-                        "snapshot_created_at": wres.snapshot_created_at,
-                        "snapshot_cutoff_date": wres.snapshot_cutoff_date,
-                        "reused_snapshot": wres.reused_snapshot,
-                        "net_return": wres.net_return,
-                        "annualized_return": wres.annualized_return,
-                        "max_drawdown": wres.max_drawdown,
-                        "sharpe_ratio": wres.sharpe_ratio,
-                        "win_rate": wres.win_rate,
-                        "trade_count": wres.trade_count,
-                        "buy_count": wres.buy_count,
-                        "sell_count": wres.sell_count,
-                        "rejection_count": wres.rejection_count,
-                        "total_fees": wres.total_fees,
-                        "final_equity": wres.final_equity,
-                        "trading_days": wres.trading_days,
-                        "closed_trade_count": wres.closed_trade_count,
-                    }
-                )
-                _atomic_write_json(item_file, rec)
-
-                if wres.reused_snapshot or offline:
-                    cache_durations.append(dt)
-                else:
-                    fetch_durations.append(dt)
-
-                _log_progress(
-                    log_path, records, idx, total, code, wres.status, batch_start_ts, fetch_durations, cache_durations
-                )
-
-                if wres.status == "failed" and wres.reason_code == "failed_network":
-                    consecutive_net_failures += 1
-                    if consecutive_net_failures >= max_consecutive_network_failures:
-                        _log_line(
-                            log_path,
-                            f"[连续网络故障暂停] 连续 {consecutive_net_failures} 只标的遭遇网络故障，"
-                            "已暂停剩余标的（保留 pending，可通过 --resume 续跑）。",
-                        )
-                        batch_status = "paused"
+                    if interrupted["flag"]:
+                        batch_status = "interrupted"
                         break
-                else:
-                    consecutive_net_failures = 0
 
-                if not offline and not reused and request_interval > 0:
-                    time.sleep(request_interval)
+                manifest["status"] = batch_status
+                manifest["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                _atomic_write_json(manifest_path, manifest)
 
-                if interrupted["flag"]:
-                    batch_status = "interrupted"
-                    break
-
-            manifest["status"] = batch_status
-            manifest["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            _atomic_write_json(manifest_path, manifest)
-
-            html_path, csv_path = generate_batch_reports(
-                manifest=manifest,
-                pool=pool_dict,
-                items=records,
-                html_path=rdir / "summary.html",
-                csv_path=rdir / "summary.csv",
-            )
-            exit_code = _compute_exit_code(records, batch_status)
-            return BatchRunSummary(
-                exit_code=exit_code,
-                run_dir=rdir,
-                html_path=html_path,
-                csv_path=csv_path,
-                total_count=total,
-                success_count=sum(1 for r in records if r["status"] == "success"),
-                skipped_count=sum(1 for r in records if r["status"] == "skipped"),
-                failed_count=sum(1 for r in records if r["status"] == "failed"),
-                pending_count=sum(1 for r in records if r["status"] in ("pending", "running")),
-                status=batch_status,
-            )
+                html_path, csv_path = generate_batch_reports(
+                    manifest=manifest,
+                    pool=pool_dict,
+                    items=records,
+                    html_path=rdir / "summary.html",
+                    csv_path=rdir / "summary.csv",
+                )
+                exit_code = _compute_exit_code(records, batch_status)
+                return BatchRunSummary(
+                    exit_code=exit_code,
+                    run_dir=rdir,
+                    html_path=html_path,
+                    csv_path=csv_path,
+                    total_count=total,
+                    success_count=sum(1 for r in records if r["status"] == "success"),
+                    skipped_count=sum(1 for r in records if r["status"] == "skipped"),
+                    failed_count=sum(1 for r in records if r["status"] == "failed"),
+                    pending_count=sum(1 for r in records if r["status"] in ("pending", "running")),
+                    status=batch_status,
+                )
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
 
@@ -812,13 +825,35 @@ def _log_progress(
     )
 
 
+_REPLAY_COMPARE_FIELDS = (
+    "security_name",
+    "snapshot_id",
+    "snapshot_source",
+    "snapshot_created_at",
+    "snapshot_cutoff_date",
+    "net_return",
+    "annualized_return",
+    "max_drawdown",
+    "sharpe_ratio",
+    "win_rate",
+    "trade_count",
+    "buy_count",
+    "sell_count",
+    "rejection_count",
+    "total_fees",
+    "final_equity",
+    "trading_days",
+    "closed_trade_count",
+)
+
+
 def replay_batch(
     *,
     run_dir: str | Path,
     output_dir: Optional[str | Path] = None,
     worker_runner: Optional[WorkerRunnerFn] = None,
 ) -> BatchRunSummary:
-    """真正离线重算已完成批次的全部成功项（不读缓存成绩），并验证与原汇总一致。"""
+    """真正离线重算已完成批次的全部成功项（不读缓存成绩），先在临时目录比对基线，一致才发布。"""
     rdir = Path(run_dir).resolve()
     manifest_path = rdir / "manifest.json"
     frozen_pool_path = rdir / "pool_frozen.json"
@@ -853,97 +888,130 @@ def replay_batch(
     run_lock_path = rdir / ".batch.lock"
 
     with _exclusive_file_lock(run_lock_path):
+        baseline_html = rdir / "summary.html"
+        baseline_csv = rdir / "summary.csv"
+        if not baseline_html.exists() or not baseline_csv.exists():
+            raise BatchReplayError(
+                f"原批次缺少冻结基线报告 summary.html 或 summary.csv，无法校验一致性: {rdir}"
+            )
+        baseline_html_bytes = baseline_html.read_bytes()
+        baseline_csv_bytes = baseline_csv.read_bytes()
+
         records = _load_all_items(rdir, pool)
         recomputed: list[dict[str, Any]] = []
 
-        for rec in records:
-            if rec["status"] != "success":
-                # 保留 skipped / failed 的已记录原因，绝不伪称已算出收益
-                recomputed.append(dict(rec))
-                continue
+        with tempfile.TemporaryDirectory(prefix="aquant_replay_") as stage_dir_str:
+            stage_dir = Path(stage_dir_str)
+            for rec in records:
+                if rec["status"] != "success":
+                    # 保留 skipped / failed 的已记录原因，绝不伪称已算出收益
+                    recomputed.append(dict(rec))
+                    continue
 
-            bound_sid = str(rec.get("snapshot_id") or rec.get("bound_snapshot_id") or "").strip()
-            if not bound_sid:
-                raise BatchReplayError(f"成功标的 {rec['code']} 缺少绑定 snapshot_id，拒绝离线复现。")
+                bound_sid = str(rec.get("snapshot_id") or rec.get("bound_snapshot_id") or "").strip()
+                if not bound_sid:
+                    raise BatchReplayError(f"成功标的 {rec['code']} 缺少绑定 snapshot_id，拒绝离线复现。")
 
-            if worker_runner is not None:
-                tmp_res = out_dir / ".tmp_replay_result.json"
-                wres = worker_runner(
-                    db_path=norm_db,
-                    symbol=rec["code"],
-                    start_date=start_d,
-                    end_date=end_d,
-                    strategy_arg=strat_arg,
-                    strategy_file=strat_file,
-                    initial_cash=cash_d,
-                    slippage_ticks=slip_i,
-                    bound_snapshot_id=bound_sid,
-                    reused_snapshot=True,
-                    offline=True,
-                    write_detail_reports=False,
-                    detail_output_dir=None,
-                    result_file=tmp_res,
-                    timeout_seconds=120.0,
-                    socket_timeout=30.0,
+                if worker_runner is not None:
+                    tmp_res = stage_dir / ".tmp_replay_result.json"
+                    wres = worker_runner(
+                        db_path=norm_db,
+                        symbol=rec["code"],
+                        start_date=start_d,
+                        end_date=end_d,
+                        strategy_arg=strat_arg,
+                        strategy_file=strat_file,
+                        initial_cash=cash_d,
+                        slippage_ticks=slip_i,
+                        bound_snapshot_id=bound_sid,
+                        reused_snapshot=True,
+                        offline=True,
+                        write_detail_reports=False,
+                        detail_output_dir=None,
+                        result_file=tmp_res,
+                        timeout_seconds=120.0,
+                        socket_timeout=30.0,
+                    )
+                    if tmp_res.exists():
+                        try:
+                            tmp_res.unlink()
+                        except OSError:
+                            pass
+                else:
+                    wres = run_batch_worker_item(
+                        db_path=norm_db,
+                        symbol=rec["code"],
+                        start_date=start_d,
+                        end_date=end_d,
+                        strategy_arg=strat_arg,
+                        strategy_file=strat_file,
+                        initial_cash=cash_d,
+                        slippage_ticks=slip_i,
+                        bound_snapshot_id=bound_sid,
+                        reused_snapshot=True,
+                        offline=True,
+                        write_detail_reports=False,
+                    )
+
+                if wres.status != "success":
+                    raise BatchReplayError(
+                        f"离线复现 {rec['code']}（快照 {bound_sid}）失败（{wres.status}/{wres.reason_code}）: {wres.reason_detail}"
+                    )
+
+                new_rec = dict(rec)
+                new_rec.update(
+                    {
+                        "security_name": wres.security_name or rec.get("security_name", ""),
+                        "snapshot_id": wres.snapshot_id,
+                        "snapshot_source": wres.snapshot_source,
+                        "snapshot_created_at": wres.snapshot_created_at,
+                        "snapshot_cutoff_date": wres.snapshot_cutoff_date,
+                        "net_return": wres.net_return,
+                        "annualized_return": wres.annualized_return,
+                        "max_drawdown": wres.max_drawdown,
+                        "sharpe_ratio": wres.sharpe_ratio,
+                        "win_rate": wres.win_rate,
+                        "trade_count": wres.trade_count,
+                        "buy_count": wres.buy_count,
+                        "sell_count": wres.sell_count,
+                        "rejection_count": wres.rejection_count,
+                        "total_fees": wres.total_fees,
+                        "final_equity": wres.final_equity,
+                        "trading_days": wres.trading_days,
+                        "closed_trade_count": wres.closed_trade_count,
+                    }
                 )
-                if tmp_res.exists():
-                    try:
-                        tmp_res.unlink()
-                    except OSError:
-                        pass
-            else:
-                wres = run_batch_worker_item(
-                    db_path=norm_db,
-                    symbol=rec["code"],
-                    start_date=start_d,
-                    end_date=end_d,
-                    strategy_arg=strat_arg,
-                    strategy_file=strat_file,
-                    initial_cash=cash_d,
-                    slippage_ticks=slip_i,
-                    bound_snapshot_id=bound_sid,
-                    reused_snapshot=True,
-                    offline=True,
-                    write_detail_reports=False,
-                )
+                diffs = [
+                    f"{k}: 原={rec.get(k)!r} vs 重算={new_rec.get(k)!r}"
+                    for k in _REPLAY_COMPARE_FIELDS
+                    if rec.get(k) != new_rec.get(k)
+                ]
+                if diffs:
+                    raise BatchReplayError(
+                        f"离线重算 {rec['code']}（快照 {bound_sid}）结果与原冻结基线不一致，拒绝发布报告: "
+                        + "; ".join(diffs)
+                    )
+                recomputed.append(new_rec)
 
-            if wres.status != "success":
-                raise BatchReplayError(
-                    f"离线复现 {rec['code']}（快照 {bound_sid}）失败（{wres.status}/{wres.reason_code}）: {wres.reason_detail}"
-                )
-
-            new_rec = dict(rec)
-            new_rec.update(
-                {
-                    "security_name": wres.security_name or rec.get("security_name", ""),
-                    "snapshot_id": wres.snapshot_id,
-                    "snapshot_source": wres.snapshot_source,
-                    "snapshot_created_at": wres.snapshot_created_at,
-                    "snapshot_cutoff_date": wres.snapshot_cutoff_date,
-                    "net_return": wres.net_return,
-                    "annualized_return": wres.annualized_return,
-                    "max_drawdown": wres.max_drawdown,
-                    "sharpe_ratio": wres.sharpe_ratio,
-                    "win_rate": wres.win_rate,
-                    "trade_count": wres.trade_count,
-                    "buy_count": wres.buy_count,
-                    "sell_count": wres.sell_count,
-                    "rejection_count": wres.rejection_count,
-                    "total_fees": wres.total_fees,
-                    "final_equity": wres.final_equity,
-                    "trading_days": wres.trading_days,
-                    "closed_trade_count": wres.closed_trade_count,
-                }
+            stage_html, stage_csv = generate_batch_reports(
+                manifest=manifest,
+                pool=pool.to_dict(include_pool_id=True),
+                items=recomputed,
+                html_path=stage_dir / "summary.html",
+                csv_path=stage_dir / "summary.csv",
             )
-            recomputed.append(new_rec)
+            stage_html_bytes = stage_html.read_bytes()
+            stage_csv_bytes = stage_csv.read_bytes()
+            if stage_html_bytes != baseline_html_bytes or stage_csv_bytes != baseline_csv_bytes:
+                raise BatchReplayError(
+                    "离线重算生成的汇总报告（summary.html / summary.csv）与原冻结基线字节不一致，拒绝发布并保留原基线。"
+                )
 
-        html_path, csv_path = generate_batch_reports(
-            manifest=manifest,
-            pool=pool.to_dict(include_pool_id=True),
-            items=recomputed,
-            html_path=out_dir / "summary.html",
-            csv_path=out_dir / "summary.csv",
-        )
+            html_path = out_dir / "summary.html"
+            csv_path = out_dir / "summary.csv"
+            _atomic_write_bytes(html_path, stage_html_bytes)
+            _atomic_write_bytes(csv_path, stage_csv_bytes)
+
         exit_code = _compute_exit_code(recomputed, str(manifest.get("status", "completed")))
         return BatchRunSummary(
             exit_code=exit_code,
