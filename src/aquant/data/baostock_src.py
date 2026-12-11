@@ -1,0 +1,366 @@
+"""BaoStock 免费数据源适配器（v0.1 主源：不复权日线、交易日历、证券基础信息、分红送转事件）。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import time
+from typing import Optional, Sequence
+
+import baostock as bs
+
+from aquant.config import (
+    DataIntegrityError,
+    classify_symbol_prefix,
+    normalize_symbol,
+    round_price,
+    to_baostock_code,
+)
+from aquant.models import CorporateAction, DailyBar, SecurityInfo
+
+FACTOR_QUANT = Decimal("0.00000001")
+
+
+@dataclass(frozen=True)
+class BaoStockFetchResult:
+    security_info: SecurityInfo
+    bars: tuple[DailyBar, ...]
+    trading_calendar: tuple[date, ...]
+    corp_actions: tuple[CorporateAction, ...]
+    warnings: tuple[str, ...] = ()
+
+
+def _parse_date(raw: str) -> Optional[date]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    return datetime.strptime(s, "%Y-%m-%d").date()
+
+
+def _parse_decimal(raw: str, default: Optional[Decimal] = Decimal("0")) -> Optional[Decimal]:
+    s = (raw or "").strip()
+    if not s:
+        return default
+    try:
+        return Decimal(s)
+    except InvalidOperation:
+        return default
+
+
+def _parse_int_shares(raw: str) -> int:
+    s = (raw or "").strip()
+    if not s:
+        return 0
+    try:
+        return int(Decimal(s))
+    except (InvalidOperation, ValueError):
+        return 0
+
+
+def _map_security_type(bs_type: str) -> str:
+    return {
+        "1": "STOCK",
+        "2": "INDEX",
+        "3": "OTHER",
+        "4": "BOND",
+        "5": "ETF",
+    }.get((bs_type or "").strip(), "OTHER")
+
+
+def fetch_from_baostock(
+    canonical_symbol: str,
+    start_date: date,
+    end_date: date,
+    max_retries: int = 2,
+    backoff_seconds: float = 1.5,
+) -> BaoStockFetchResult:
+    """使用 BaoStock 匿名会话拉取单标的原始日线、日历、基础信息与分红送转数据。"""
+    sym = normalize_symbol(canonical_symbol)
+    bs_code = to_baostock_code(sym)
+    start_str = start_date.isoformat()
+    end_str = end_date.isoformat()
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        try:
+            return _fetch_once(sym, bs_code, start_date, end_date, start_str, end_str)
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(backoff_seconds * (2**attempt))
+
+    raise RuntimeError(f"BaoStock 拉取 {sym} ({start_str}..{end_str}) 失败: {last_exc}") from last_exc
+
+
+def _consume_result_rows(rs: object, query_name: str) -> list[dict[str, str]]:
+    """安全遍历 BaoStock ResultData：同时检查初始错误与分页迭代中途/结束后的 error_code。"""
+    if getattr(rs, "error_code", None) != "0":
+        raise RuntimeError(
+            f"BaoStock {query_name} 失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
+        )
+    rows: list[dict[str, str]] = []
+    while rs.next():  # type: ignore[attr-defined]
+        if getattr(rs, "error_code", None) != "0":
+            raise RuntimeError(
+                f"BaoStock {query_name} 迭代中途失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
+            )
+        rows.append(dict(zip(rs.fields, rs.get_row_data())))  # type: ignore[attr-defined]
+    # ResultData.next() 在翻页失败时会改写 error_code 并返回 False
+    if getattr(rs, "error_code", None) != "0":
+        raise RuntimeError(
+            f"BaoStock {query_name} 翻页迭代失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
+        )
+    return rows
+
+
+def _fetch_once(
+    sym: str,
+    bs_code: str,
+    start_date: date,
+    end_date: date,
+    start_str: str,
+    end_str: str,
+) -> BaoStockFetchResult:
+    lg = bs.login()
+    if lg.error_code != "0":
+        raise RuntimeError(f"BaoStock 登录失败: {lg.error_code} {lg.error_msg}")
+
+    try:
+        # 1) 证券基础信息
+        sec_info = _query_security_info(sym, bs_code)
+
+        # 2) 交易所交易日历
+        cal_dates = _query_trade_calendar(start_str, end_str)
+
+        # 3) 原始不复权日线（adjustflag="3"）
+        bars = _query_raw_bars(sym, bs_code, start_str, end_str)
+
+        # 4) 分红送转公司行为 + 全历史后复权因子单次步进校验（不吞错误、不伪造日期）
+        corp_actions, action_warnings = _query_corp_actions(
+            sym, bs_code, start_date, end_date, bars=bars
+        )
+
+        return BaoStockFetchResult(
+            security_info=sec_info,
+            bars=tuple(bars),
+            trading_calendar=tuple(cal_dates),
+            corp_actions=tuple(corp_actions),
+            warnings=tuple(action_warnings),
+        )
+    finally:
+        bs.logout()
+
+
+def _query_security_info(sym: str, bs_code: str) -> SecurityInfo:
+    ex, inferred_board = classify_symbol_prefix(sym)
+    rs = bs.query_stock_basic(code=bs_code)
+    rows = _consume_result_rows(rs, "query_stock_basic")
+
+    if not rows:
+        raise DataIntegrityError(sym, None, f"BaoStock 未返回 {bs_code} 的证券基础信息。")
+
+    row = rows[0]
+    sec_type = _map_security_type(row.get("type", ""))
+    board = inferred_board if sec_type == "STOCK" else "OTHER"
+    return SecurityInfo(
+        symbol=sym,
+        name=row.get("code_name", "").strip(),
+        exchange=ex,
+        security_type=sec_type,
+        board=board,
+        ipo_date=_parse_date(row.get("ipoDate", "")),
+        out_date=_parse_date(row.get("outDate", "")),
+    )
+
+
+def _query_trade_calendar(start_str: str, end_str: str) -> list[date]:
+    rs = bs.query_trade_dates(start_date=start_str, end_date=end_str)
+    rows = _consume_result_rows(rs, "query_trade_dates")
+
+    dates: list[date] = []
+    for row in rows:
+        if row.get("is_trading_day") == "1":
+            d = _parse_date(row.get("calendar_date", ""))
+            if d is not None:
+                dates.append(d)
+    return sorted(set(dates))
+
+
+def _query_raw_bars(sym: str, bs_code: str, start_str: str, end_str: str) -> list[DailyBar]:
+    fields = "date,code,open,high,low,close,preclose,volume,amount,tradestatus,isST"
+    rs = bs.query_history_k_data_plus(
+        bs_code,
+        fields,
+        start_date=start_str,
+        end_date=end_str,
+        frequency="d",
+        adjustflag="3",  # 3 = 不复权原始价
+    )
+    rows = _consume_result_rows(rs, "query_history_k_data_plus")
+
+    bars: list[DailyBar] = []
+    for row in rows:
+        td = _parse_date(row.get("date", ""))
+        if td is None:
+            continue
+
+        tradestatus = (row.get("tradestatus") or "").strip()
+        if tradestatus not in ("0", "1"):
+            raise DataIntegrityError(
+                sym,
+                td,
+                f"BaoStock 缺少有效开盘可见交易状态 tradestatus={tradestatus!r}。",
+            )
+        is_st_raw = (row.get("isST") or "").strip()
+        if is_st_raw not in ("0", "1"):
+            raise DataIntegrityError(
+                sym,
+                td,
+                f"BaoStock 缺少有效风险警示状态 isST={is_st_raw!r}。",
+            )
+
+        is_st = is_st_raw == "1"
+        vol = _parse_int_shares(row.get("volume", ""))
+        # 严格仅使用开盘前可见的 tradestatus 判断停牌，不用收盘后才齐全的全天成交量反推
+        is_suspended = tradestatus == "0"
+
+        op = _parse_decimal(row.get("open", ""), Decimal("0")) or Decimal("0")
+        hi = _parse_decimal(row.get("high", ""), Decimal("0")) or Decimal("0")
+        lo = _parse_decimal(row.get("low", ""), Decimal("0")) or Decimal("0")
+        cl = _parse_decimal(row.get("close", ""), Decimal("0")) or Decimal("0")
+        pre = _parse_decimal(row.get("preclose", ""), None)
+        amt = _parse_decimal(row.get("amount", ""), Decimal("0")) or Decimal("0")
+
+        bars.append(
+            DailyBar(
+                symbol=sym,
+                trade_date=td,
+                open=op,
+                high=hi,
+                low=lo,
+                close=cl,
+                preclose=pre,
+                volume=vol,
+                amount=amt,
+                is_suspended=is_suspended,
+                is_st=is_st,
+                source="baostock",
+            )
+        )
+    return sorted(bars, key=lambda b: b.trade_date)
+
+
+def _query_corp_actions(
+    sym: str,
+    bs_code: str,
+    start_date: date,
+    end_date: date,
+    bars: Sequence[DailyBar] = (),
+) -> tuple[list[CorporateAction], list[str]]:
+    actions_by_ex: dict[date, CorporateAction] = {}
+    warnings: list[str] = []
+
+    for year in range(start_date.year, end_date.year + 1):
+        rs = bs.query_dividend_data(code=bs_code, year=str(year), yearType="operate")
+        rows = _consume_result_rows(rs, f"query_dividend_data({year})")
+        for row in rows:
+            ex_d = _parse_date(row.get("dividOperateDate", ""))
+            if ex_d is None or ex_d < start_date or ex_d > end_date:
+                continue
+
+            # 严禁将缺失的派息日/上市日回填为除息日：保留 None 交给正式账本校验拦截
+            rec_d = _parse_date(row.get("dividRegistDate", ""))
+            pay_d = _parse_date(row.get("dividPayDate", ""))
+            list_d = _parse_date(row.get("dividStockMarketDate", ""))
+
+            cash_div = _parse_decimal(row.get("dividCashPsBeforeTax", ""), Decimal("0")) or Decimal("0")
+            bonus_ps = _parse_decimal(row.get("dividStocksPs", ""), Decimal("0")) or Decimal("0")
+            transfer_ps = _parse_decimal(row.get("dividReserveToStockPs", ""), Decimal("0")) or Decimal("0")
+
+            if cash_div == 0 and bonus_ps == 0 and transfer_ps == 0:
+                continue
+
+            actions_by_ex[ex_d] = CorporateAction(
+                symbol=sym,
+                ex_date=ex_d,
+                record_date=rec_d,
+                pay_date=pay_d,
+                share_listing_date=list_d,
+                cash_div_per_share=cash_div,
+                bonus_ratio=bonus_ps,
+                transfer_ratio=transfer_ps,
+                allotment_ratio=Decimal("0"),
+                allotment_price=Decimal("0"),
+                ex_ref_price=None,
+                price_factor=None,
+                action_type="DIVIDEND_OR_SPLIT",
+                source="baostock",
+            )
+
+    # 强制校验 query_adjust_factor（查询失败必须抛错，绝不把失败当成无事件）
+    # 使用 1990-01-01..end_date 的后复权因子（backAdjustFactor 仅向前累乘，无未来前视）计算单次步进因子
+    rs_adj = bs.query_adjust_factor(
+        code=bs_code,
+        start_date="1990-01-01",
+        end_date=end_date.isoformat(),
+    )
+    adj_rows = _consume_result_rows(rs_adj, "query_adjust_factor")
+
+    parsed_adj: list[tuple[date, Optional[Decimal]]] = []
+    for row in adj_rows:
+        ex_d = _parse_date(row.get("dividOperateDate", ""))
+        if ex_d is None or ex_d > end_date:
+            continue
+        bf = _parse_decimal(row.get("backAdjustFactor", ""), None)
+        parsed_adj.append((ex_d, bf))
+    parsed_adj.sort(key=lambda item: item[0])
+
+    step_factor_by_ex: dict[date, Decimal] = {}
+    prev_back: Optional[Decimal] = None
+    for ex_d, bf in parsed_adj:
+        step_f: Optional[Decimal] = None
+        if bf is not None and bf > 0:
+            if prev_back is not None and prev_back > 0:
+                step_f = (bf / prev_back).quantize(FACTOR_QUANT, rounding=ROUND_HALF_UP)
+            else:
+                step_f = bf.quantize(FACTOR_QUANT, rounding=ROUND_HALF_UP)
+            prev_back = bf
+        if start_date <= ex_d <= end_date:
+            if step_f is not None and step_f > 0:
+                step_factor_by_ex[ex_d] = step_f
+            # 若区间内存在实际除权变动（排除上市日 backAdjustFactor=1.0 的初始锚点）但分红送转表缺失，记录未覆盖事件
+            is_ipo_anchor = step_f is not None and step_f == Decimal("1").quantize(FACTOR_QUANT)
+            if ex_d not in actions_by_ex and not is_ipo_anchor:
+                actions_by_ex[ex_d] = CorporateAction(
+                    symbol=sym,
+                    ex_date=ex_d,
+                    price_factor=step_f,
+                    action_type="UNRESOLVED_EX_EVENT",
+                    source="baostock_adjust_factor_check",
+                )
+                warnings.append(f"在 {ex_d.isoformat()} 检测到复权因子变动但分红送转明细缺失。")
+
+    # 结合当日原始行情 preclose（BaoStock 在除权日返回的交易所官方除权除息参考价）与单次步进因子回填参考价/因子
+    sorted_bars = sorted(bars, key=lambda b: b.trade_date)
+    bar_idx_by_date = {b.trade_date: i for i, b in enumerate(sorted_bars)}
+    for ex_d, act in list(actions_by_ex.items()):
+        verified_ref = act.ex_ref_price
+        verified_factor = step_factor_by_ex.get(ex_d, act.price_factor)
+
+        idx = bar_idx_by_date.get(ex_d)
+        if idx is not None:
+            bar_ex = sorted_bars[idx]
+            if bar_ex.preclose is not None and bar_ex.preclose > 0:
+                if not bar_ex.is_suspended:
+                    verified_ref = round_price(bar_ex.preclose)
+                elif idx > 0 and sorted_bars[idx - 1].close != bar_ex.preclose:
+                    verified_ref = round_price(bar_ex.preclose)
+
+        actions_by_ex[ex_d] = replace(
+            act,
+            ex_ref_price=verified_ref,
+            price_factor=verified_factor,
+        )
+
+    return sorted(actions_by_ex.values(), key=lambda a: a.ex_date), warnings
