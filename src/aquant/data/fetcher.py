@@ -175,10 +175,17 @@ def load_or_fetch_snapshot(
                 validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
             return bundle
         if require_valid:
+            extra_hint = ""
+            if cached_any is not None:
+                extra_hint = (
+                    f"（本地虽存在旧版或降级快照 {cached_any.snapshot_id}，但未经新版完整性核验，"
+                    "仍保留供只读查看，不可用于正式回测）"
+                )
             raise DataIntegrityError(
                 sym,
                 None,
-                f"主源 BaoStock 获取完整快照失败（{fetch_err}），且本地无覆盖 {start_date}..{end_date} 的 VALID 完整快照；"
-                "为防止遗漏分红/除权、ST/停牌状态或交易日历导致错误盈亏，已拒绝仅凭价量备用源继续正式回测。",
+                f"主源 BaoStock 获取完整快照失败（{fetch_err}），且本地无覆盖 {start_date}..{end_date} "
+                f"且通过新版核验的 VALID 完整快照{extra_hint}；"
+                "为防止遗漏分红/除权参考价、ST/停牌状态或交易日历导致错误盈亏，已拒绝继续正式回测。",
             ) from fetch_err
         raise

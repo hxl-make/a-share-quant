@@ -11,17 +11,21 @@ import subprocess
 import sys
 from unittest.mock import MagicMock, patch
 
+import duckdb
 import pytest
 
 from aquant.cli import main as cli_main
 from aquant.config import DataIntegrityError
-from aquant.data.baostock_src import _query_corp_actions
+from aquant.data.baostock_src import BaoStockFetchResult, _query_corp_actions
 from aquant.data.fetcher import fetch_and_freeze_snapshot, load_or_fetch_snapshot
+from aquant.data.schema import SNAPSHOT_VERIFICATION_VERSION, init_schema
 from aquant.data.store import DataStore, validate_snapshot_for_backtest
 from aquant.data.tencent_src import EndpointForbiddenError, fetch_raw_bars_from_tencent
 from aquant.engine.ledger import DailyLedgerEngine
+from aquant.engine.rules import compute_price_limits
 from aquant.models import (
     BacktestConfig,
+    CorporateAction,
     DailyBar,
     OrderIntent,
     PortfolioView,
@@ -730,3 +734,413 @@ def test_run_demo_bat_detects_python_exe_without_py_launcher(tmp_path: Path) -> 
     )
     assert "[1/3] 检测到 Python 环境: python" in proc.stdout, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def _create_legacy_ce056ea_db(
+    db_path: Path,
+    snapshot_id: str,
+    symbol: str,
+    bars: list[DailyBar],
+    sec: SecurityInfo,
+    corp_actions: list[CorporateAction],
+) -> None:
+    """按旧提交 ce056ea 的 10 列 snapshots / 14 列 corp_actions 结构构造未迁移旧库。"""
+    conn = duckdb.connect(str(db_path), read_only=False)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE snapshots (
+                snapshot_id VARCHAR PRIMARY KEY,
+                symbol VARCHAR NOT NULL,
+                start_date DATE NOT NULL,
+                end_date DATE NOT NULL,
+                cutoff_date DATE NOT NULL,
+                primary_source VARCHAR NOT NULL,
+                fallback_used BOOLEAN NOT NULL,
+                degraded_notes VARCHAR NOT NULL,
+                created_at VARCHAR NOT NULL,
+                status VARCHAR NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE security_info (
+                snapshot_id VARCHAR NOT NULL,
+                symbol VARCHAR NOT NULL,
+                name VARCHAR NOT NULL,
+                exchange VARCHAR NOT NULL,
+                security_type VARCHAR NOT NULL,
+                board VARCHAR NOT NULL,
+                ipo_date DATE,
+                out_date DATE,
+                PRIMARY KEY (snapshot_id, symbol)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE bars_raw (
+                snapshot_id VARCHAR NOT NULL,
+                symbol VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                open DECIMAL(18, 4) NOT NULL,
+                high DECIMAL(18, 4) NOT NULL,
+                low DECIMAL(18, 4) NOT NULL,
+                close DECIMAL(18, 4) NOT NULL,
+                preclose DECIMAL(18, 4),
+                volume BIGINT NOT NULL,
+                amount DECIMAL(20, 4) NOT NULL,
+                is_suspended BOOLEAN NOT NULL,
+                is_st BOOLEAN NOT NULL,
+                source VARCHAR NOT NULL,
+                PRIMARY KEY (snapshot_id, symbol, trade_date)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE trade_cal (
+                snapshot_id VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                is_open BOOLEAN NOT NULL,
+                PRIMARY KEY (snapshot_id, trade_date)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE corp_actions (
+                snapshot_id VARCHAR NOT NULL,
+                symbol VARCHAR NOT NULL,
+                ex_date DATE NOT NULL,
+                record_date DATE,
+                pay_date DATE,
+                share_listing_date DATE,
+                cash_div_per_share DECIMAL(18, 6) NOT NULL,
+                bonus_ratio DECIMAL(18, 6) NOT NULL,
+                transfer_ratio DECIMAL(18, 6) NOT NULL,
+                allotment_ratio DECIMAL(18, 6) NOT NULL,
+                allotment_price DECIMAL(18, 6) NOT NULL,
+                ex_ref_price DECIMAL(18, 4),
+                action_type VARCHAR NOT NULL,
+                source VARCHAR NOT NULL,
+                PRIMARY KEY (snapshot_id, symbol, ex_date, action_type)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                snapshot_id,
+                symbol,
+                bars[0].trade_date,
+                bars[-1].trade_date,
+                bars[-1].trade_date,
+                "baostock",
+                False,
+                "[]",
+                "2026-12-10T10:00:00Z",
+                "VALID",
+            ],
+        )
+        conn.execute(
+            "INSERT INTO security_info VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [snapshot_id, sec.symbol, sec.name, sec.exchange, sec.security_type, sec.board, sec.ipo_date, sec.out_date],
+        )
+        conn.executemany(
+            "INSERT INTO bars_raw VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                [
+                    snapshot_id,
+                    b.symbol,
+                    b.trade_date,
+                    b.open,
+                    b.high,
+                    b.low,
+                    b.close,
+                    b.preclose,
+                    b.volume,
+                    b.amount,
+                    b.is_suspended,
+                    b.is_st,
+                    b.source,
+                ]
+                for b in bars
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO trade_cal VALUES (?, ?, ?)",
+            [[snapshot_id, b.trade_date, True] for b in bars],
+        )
+        if corp_actions:
+            conn.executemany(
+                "INSERT INTO corp_actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    [
+                        snapshot_id,
+                        a.symbol,
+                        a.ex_date,
+                        a.record_date,
+                        a.pay_date,
+                        a.share_listing_date,
+                        a.cash_div_per_share,
+                        a.bonus_ratio,
+                        a.transfer_ratio,
+                        a.allotment_ratio,
+                        a.allotment_price,
+                        a.ex_ref_price,
+                        a.action_type,
+                        a.source,
+                    ]
+                    for a in corp_actions
+                ],
+            )
+    finally:
+        conn.close()
+
+
+def _gree_2024_08_sample() -> tuple[SecurityInfo, list[DailyBar], CorporateAction, CorporateAction]:
+    """构造格力电器 000651.SZ 2024-08-26~2024-09-02 旧库未核验事件与新版已核验事件对照数据。"""
+    sec = SecurityInfo("000651.SZ", "格力电器", "SZ", "STOCK", "MAINBOARD", date(1996, 11, 18))
+    bars = [
+        DailyBar("000651.SZ", date(2024, 8, 26), Decimal("40.90"), Decimal("41.40"), Decimal("40.80"), Decimal("41.30"), Decimal("40.85"), 25_000_000, Decimal("1030000000")),
+        DailyBar("000651.SZ", date(2024, 8, 27), Decimal("41.30"), Decimal("41.95"), Decimal("41.20"), Decimal("41.77"), Decimal("41.30"), 30_000_000, Decimal("1248000000")),
+        # 2024-08-28 除息日：交易所官方除权参考价 39.44（涨停 43.38），而旧算法 41.77 - 2.38 = 39.39 会算出错误涨停 43.33
+        DailyBar("000651.SZ", date(2024, 8, 28), Decimal("39.50"), Decimal("40.10"), Decimal("39.30"), Decimal("39.90"), Decimal("39.44"), 28_000_000, Decimal("1115000000")),
+        DailyBar("000651.SZ", date(2024, 8, 29), Decimal("39.95"), Decimal("40.50"), Decimal("39.80"), Decimal("40.30"), Decimal("39.90"), 22_000_000, Decimal("884000000")),
+        DailyBar("000651.SZ", date(2024, 8, 30), Decimal("40.35"), Decimal("41.00"), Decimal("40.20"), Decimal("40.80"), Decimal("40.30"), 24_000_000, Decimal("976000000")),
+        DailyBar("000651.SZ", date(2024, 9, 2), Decimal("40.80"), Decimal("41.20"), Decimal("40.50"), Decimal("40.95"), Decimal("40.80"), 21_000_000, Decimal("858000000")),
+    ]
+    # 旧版 ce056ea 保存的未核验事件：无 ex_ref_price / 无 price_factor，甚至可能用除息日代填到账日
+    legacy_act = CorporateAction(
+        symbol="000651.SZ",
+        ex_date=date(2024, 8, 28),
+        record_date=date(2024, 8, 27),
+        pay_date=date(2024, 8, 28),
+        share_listing_date=date(2024, 8, 28),
+        cash_div_per_share=Decimal("2.38"),
+        ex_ref_price=None,
+        price_factor=None,
+    )
+    # 新版采集的已核验事件：明确保存交易所除息参考价 39.44 与步进复权因子 1.05907687
+    verified_act = CorporateAction(
+        symbol="000651.SZ",
+        ex_date=date(2024, 8, 28),
+        record_date=date(2024, 8, 27),
+        pay_date=date(2024, 8, 28),
+        share_listing_date=None,
+        cash_div_per_share=Decimal("2.38"),
+        ex_ref_price=Decimal("39.44"),
+        price_factor=Decimal("1.05907687"),
+    )
+    return sec, bars, legacy_act, verified_act
+
+
+def test_legacy_unverified_snapshot_blocked_readonly_and_migrated_then_rebuilt_online(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PR #3 复审阻塞回归：旧库只读与 schema 迁移后两条路径均禁止旧快照出正式报告，在线可重建且新快照可离线复现。"""
+    sec, bars, legacy_act, verified_act = _gree_2024_08_sample()
+    start_s, end_s = bars[0].trade_date.isoformat(), bars[-1].trade_date.isoformat()
+    legacy_id = "snap_000651_SZ_legacy_ce056ea"
+
+    # 1) 路径一：旧库只读（未执行 schema 迁移）
+    db_ro = tmp_path / "legacy_readonly.duckdb"
+    out_ro = tmp_path / "reports_ro"
+    _create_legacy_ce056ea_db(db_ro, legacy_id, "000651.SZ", bars, sec, [legacy_act])
+    store_ro = DataStore(db_ro)
+
+    # 旧快照仍保留供只读查看，但其核验状态必须为未知（None），绝不能推定为 True
+    viewed_ro = store_ro.load_snapshot(legacy_id)
+    assert viewed_ro.metadata.snapshot_id == legacy_id
+    assert viewed_ro.metadata.has_independent_calendar is None
+    assert viewed_ro.metadata.has_corp_actions is None
+    assert viewed_ro.metadata.has_security_status is None
+    assert viewed_ro.metadata.verification_version is None
+    assert store_ro.find_latest_snapshot("000651.SZ", bars[0].trade_date, bars[-1].trade_date, require_valid=True) is None
+
+    # 离线与显式指定旧 ID 均阻断正式报告，并给出清晰原因和刷新提示
+    rc_off_ro = cli_main(
+        ["--db", str(db_ro), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--offline", "--output-dir", str(out_ro)]
+    )
+    err_off_ro = capsys.readouterr().err
+    assert rc_off_ro == 1
+    assert legacy_id in err_off_ro and ("刷新" in err_off_ro or "--refresh" in err_off_ro)
+    assert not out_ro.exists() or not list(out_ro.glob("*.html"))
+
+    rc_id_ro = cli_main(
+        ["--db", str(db_ro), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--snapshot-id", legacy_id, "--output-dir", str(out_ro)]
+    )
+    err_id_ro = capsys.readouterr().err
+    assert rc_id_ro == 1
+    assert legacy_id in err_id_ro and ("刷新" in err_id_ro or "--refresh" in err_id_ro)
+    assert not out_ro.exists() or not list(out_ro.glob("*.html"))
+
+    # 2) 路径二：执行 schema 迁移后（无 DEFAULT TRUE 回填，旧行新列保持 NULL）
+    db_mig = tmp_path / "legacy_migrated.duckdb"
+    out_mig = tmp_path / "reports_mig"
+    _create_legacy_ce056ea_db(db_mig, legacy_id, "000651.SZ", bars, sec, [legacy_act])
+
+    conn = duckdb.connect(str(db_mig), read_only=False)
+    try:
+        init_schema(conn)
+        migrated_flags = conn.execute(
+            """
+            SELECT has_independent_calendar, has_corp_actions, has_security_status, verification_version
+            FROM snapshots WHERE snapshot_id = ?
+            """,
+            [legacy_id],
+        ).fetchone()
+    finally:
+        conn.close()
+    assert migrated_flags == (None, None, None, None)
+
+    store_mig = DataStore(db_mig)
+    viewed_mig = store_mig.load_snapshot(legacy_id)
+    assert viewed_mig.metadata.has_independent_calendar is None
+    assert viewed_mig.metadata.has_corp_actions is None
+    assert viewed_mig.metadata.has_security_status is None
+    assert viewed_mig.metadata.verification_version is None
+    assert store_mig.find_latest_snapshot("000651.SZ", bars[0].trade_date, bars[-1].trade_date, require_valid=True) is None
+
+    rc_off_mig = cli_main(
+        ["--db", str(db_mig), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--offline", "--output-dir", str(out_mig)]
+    )
+    err_off_mig = capsys.readouterr().err
+    assert rc_off_mig == 1
+    assert legacy_id in err_off_mig and ("刷新" in err_off_mig or "--refresh" in err_off_mig)
+    assert not out_mig.exists() or not list(out_mig.glob("*.html"))
+
+    rc_id_mig = cli_main(
+        ["--db", str(db_mig), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--snapshot-id", legacy_id, "--output-dir", str(out_mig)]
+    )
+    err_id_mig = capsys.readouterr().err
+    assert rc_id_mig == 1
+    assert legacy_id in err_id_mig
+    assert not out_mig.exists() or not list(out_mig.glob("*.html"))
+
+    # 主源失败时联网运行也不得回退到旧未核验快照
+    with patch("aquant.data.fetcher.fetch_from_baostock", side_effect=RuntimeError("BaoStock down")):
+        rc_fail = cli_main(
+            ["--db", str(db_mig), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--output-dir", str(out_mig)]
+        )
+    assert rc_fail == 1
+    assert not out_mig.exists() or not list(out_mig.glob("*.html"))
+
+    # 3) 在线重建：缺少新版核验依据时允许联网重拉，生成新版快照且保留旧快照供查看
+    fresh_bs = BaoStockFetchResult(
+        security_info=sec,
+        bars=tuple(bars),
+        trading_calendar=tuple(b.trade_date for b in bars),
+        corp_actions=(verified_act,),
+        warnings=(),
+    )
+    out_online = tmp_path / "reports_online"
+    with patch("aquant.data.fetcher.fetch_from_baostock", return_value=fresh_bs) as mock_fetch:
+        rc_online = cli_main(
+            ["--db", str(db_mig), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--output-dir", str(out_online)]
+        )
+    assert rc_online == 0
+    assert mock_fetch.call_count == 1
+
+    new_meta = store_mig.find_latest_snapshot("000651.SZ", bars[0].trade_date, bars[-1].trade_date, require_valid=True)
+    assert new_meta is not None
+    assert new_meta.snapshot_id != legacy_id
+    assert new_meta.verification_version == SNAPSHOT_VERIFICATION_VERSION
+    assert new_meta.has_independent_calendar is True
+    assert new_meta.has_corp_actions is True
+    assert new_meta.has_security_status is True
+
+    # 验证新快照 2024-08-28 的涨停价为 43.38（而非旧库算出的 43.33）
+    new_bundle = store_mig.load_snapshot(new_meta.snapshot_id)
+    assert len(new_bundle.corp_actions) == 1
+    assert new_bundle.corp_actions[0].ex_ref_price == Decimal("39.44")
+    assert new_bundle.corp_actions[0].price_factor == Decimal("1.05907687")
+    lim_down, lim_up = compute_price_limits(
+        "000651.SZ", date(2024, 8, 28), Decimal("41.77"), ex_action=new_bundle.corp_actions[0]
+    )
+    assert (lim_down, lim_up) == (Decimal("35.50"), Decimal("43.38"))
+
+    # 旧快照仍保留在库中供查看，但显式指定旧 ID 依然禁止正式报告
+    assert store_mig.load_snapshot(legacy_id).metadata.snapshot_id == legacy_id
+    rc_old_after = cli_main(
+        ["--db", str(db_mig), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--snapshot-id", legacy_id, "--output-dir", str(tmp_path / "reports_old_after")]
+    )
+    assert rc_old_after == 1
+
+    # 4) 新快照离线复跑：与在线输出逐字节一致
+    out_offline = tmp_path / "reports_offline"
+    with patch("aquant.data.fetcher.fetch_from_baostock", side_effect=AssertionError("offline must not fetch")):
+        rc_replay = cli_main(
+            ["--db", str(db_mig), "backtest", "--symbol", "000651.SZ", "--start", start_s, "--end", end_s, "--offline", "--output-dir", str(out_offline)]
+        )
+    assert rc_replay == 0
+    online_files = {p.name: p.read_bytes() for p in out_online.iterdir()}
+    offline_files = {p.name: p.read_bytes() for p in out_offline.iterdir()}
+    assert online_files == offline_files and len(online_files) == 4
+
+
+def test_legacy_adjust_factor_error_snapshot_and_a29685f_default_true_migrated_db_blocked(
+    tmp_path: Path,
+) -> None:
+    """回归：旧版因子查询出错后保存的无事件 VALID 快照，及曾被旧迁移 DEFAULT TRUE 污染的库，均不得通过正式校验。"""
+    sec, bars, _, verified_act = _gree_2024_08_sample()
+    start_d, end_d = bars[0].trade_date, bars[-1].trade_date
+
+    # 1) 旧版因子接口报错吞错后写入的无事件 VALID 快照（ce056ea 结构）
+    db_err = tmp_path / "legacy_factor_err.duckdb"
+    err_sid = "snap_legacy_factor_err"
+    _create_legacy_ce056ea_db(db_err, err_sid, "000651.SZ", bars, sec, corp_actions=[])
+    store_err = DataStore(db_err)
+    with pytest.raises(DataIntegrityError, match="旧版|核验"):
+        load_or_fetch_snapshot(store_err, "000651.SZ", start_d, end_d, offline=True, require_valid=True)
+    with pytest.raises(DataIntegrityError, match="旧版|核验"):
+        load_or_fetch_snapshot(store_err, "000651.SZ", start_d, end_d, snapshot_id=err_sid, require_valid=True)
+
+    # 2) 模拟已被上一版 a29685f 的 DEFAULT TRUE 迁移污染（有 3 个 has_*=TRUE 列，但无 verification_version 列）
+    conn = duckdb.connect(str(db_err), read_only=False)
+    try:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN has_independent_calendar BOOLEAN DEFAULT TRUE")
+        conn.execute("ALTER TABLE snapshots ADD COLUMN has_corp_actions BOOLEAN DEFAULT TRUE")
+        conn.execute("ALTER TABLE snapshots ADD COLUMN has_security_status BOOLEAN DEFAULT TRUE")
+        conn.execute("ALTER TABLE corp_actions ADD COLUMN price_factor DECIMAL(18, 8)")
+    finally:
+        conn.close()
+
+    # 只读状态：缺少 verification_version，仍必须阻断
+    assert store_err.find_latest_snapshot("000651.SZ", start_d, end_d, require_valid=True) is None
+    with pytest.raises(DataIntegrityError, match="核验版本"):
+        load_or_fetch_snapshot(store_err, "000651.SZ", start_d, end_d, offline=True, require_valid=True)
+
+    # 执行新版 init_schema 迁移后：verification_version 为 NULL，依然阻断
+    conn2 = duckdb.connect(str(db_err), read_only=False)
+    try:
+        init_schema(conn2)
+        ver_val = conn2.execute(
+            "SELECT verification_version FROM snapshots WHERE snapshot_id = ?", [err_sid]
+        ).fetchone()
+    finally:
+        conn2.close()
+    assert ver_val == (None,)
+    assert store_err.find_latest_snapshot("000651.SZ", start_d, end_d, require_valid=True) is None
+    with pytest.raises(DataIntegrityError, match="核验版本"):
+        load_or_fetch_snapshot(store_err, "000651.SZ", start_d, end_d, offline=True, require_valid=True)
+
+    # 联网重建后可恢复正式回测与离线复现
+    fresh_bs = BaoStockFetchResult(
+        security_info=sec,
+        bars=tuple(bars),
+        trading_calendar=tuple(b.trade_date for b in bars),
+        corp_actions=(verified_act,),
+        warnings=(),
+    )
+    with patch("aquant.data.fetcher.fetch_from_baostock", return_value=fresh_bs):
+        rebuilt = load_or_fetch_snapshot(store_err, "000651.SZ", start_d, end_d, offline=False, require_valid=True)
+    assert rebuilt.metadata.snapshot_id != err_sid
+    assert rebuilt.metadata.verification_version == SNAPSHOT_VERIFICATION_VERSION
+    replayed = load_or_fetch_snapshot(store_err, "000651.SZ", start_d, end_d, offline=True, require_valid=True)
+    assert replayed.metadata.snapshot_id == rebuilt.metadata.snapshot_id

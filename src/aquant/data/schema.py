@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import duckdb
 
+SNAPSHOT_VERIFICATION_VERSION = 2
+
 DDL_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -17,9 +19,10 @@ DDL_STATEMENTS = (
         degraded_notes VARCHAR NOT NULL,
         created_at VARCHAR NOT NULL,
         status VARCHAR NOT NULL,
-        has_independent_calendar BOOLEAN NOT NULL DEFAULT TRUE,
-        has_corp_actions BOOLEAN NOT NULL DEFAULT TRUE,
-        has_security_status BOOLEAN NOT NULL DEFAULT TRUE
+        has_independent_calendar BOOLEAN,
+        has_corp_actions BOOLEAN,
+        has_security_status BOOLEAN,
+        verification_version INTEGER
     )
     """,
     """
@@ -84,9 +87,10 @@ DDL_STATEMENTS = (
 )
 
 MIGRATION_STATEMENTS = (
-    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_independent_calendar BOOLEAN DEFAULT TRUE",
-    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_corp_actions BOOLEAN DEFAULT TRUE",
-    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_security_status BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_independent_calendar BOOLEAN",
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_corp_actions BOOLEAN",
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS has_security_status BOOLEAN",
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS verification_version INTEGER",
     "ALTER TABLE corp_actions ADD COLUMN IF NOT EXISTS price_factor DECIMAL(18, 8)",
 )
 

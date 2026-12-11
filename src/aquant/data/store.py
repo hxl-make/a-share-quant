@@ -13,7 +13,7 @@ import uuid
 import duckdb
 
 from aquant.config import DataIntegrityError, normalize_symbol
-from aquant.data.schema import init_schema
+from aquant.data.schema import SNAPSHOT_VERIFICATION_VERSION, init_schema
 from aquant.models import CorporateAction, DailyBar, SecurityInfo
 
 
@@ -29,9 +29,10 @@ class SnapshotMetadata:
     degraded_notes: tuple[str, ...]
     created_at: str
     status: str
-    has_independent_calendar: bool = True
-    has_corp_actions: bool = True
-    has_security_status: bool = True
+    has_independent_calendar: Optional[bool] = None
+    has_corp_actions: Optional[bool] = None
+    has_security_status: Optional[bool] = None
+    verification_version: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -95,17 +96,34 @@ def validate_snapshot_for_backtest(
             )
 
     missing_caps: list[str] = []
-    if not meta.has_independent_calendar:
+    unknown_caps: list[str] = []
+
+    if meta.has_independent_calendar is False:
         missing_caps.append("独立交易所日历")
-    if not meta.has_corp_actions:
+    elif meta.has_independent_calendar is None:
+        unknown_caps.append("独立交易所日历核验状态未知")
+
+    if meta.has_corp_actions is False:
         missing_caps.append("公司行为/分红除权数据")
-    if not meta.has_security_status:
+    elif meta.has_corp_actions is None:
+        unknown_caps.append("公司行为/除权因子核验状态未知")
+
+    if meta.has_security_status is False:
         missing_caps.append("每日停牌与 ST 状态")
+    elif meta.has_security_status is None:
+        unknown_caps.append("每日停牌与 ST 状态核验状态未知")
+
+    unverified_version = (
+        meta.verification_version is None
+        or meta.verification_version < SNAPSHOT_VERIFICATION_VERSION
+    )
 
     if meta.status != "VALID" or meta.fallback_used or missing_caps:
         detail_parts: list[str] = []
         if missing_caps:
             detail_parts.append("缺少: " + "、".join(missing_caps))
+        if unknown_caps:
+            detail_parts.append("未知: " + "、".join(unknown_caps))
         if meta.degraded_notes:
             detail_parts.append("; ".join(meta.degraded_notes))
         detail_suffix = f"（{' | '.join(detail_parts)}）" if detail_parts else ""
@@ -115,6 +133,25 @@ def validate_snapshot_for_backtest(
             f"快照 {meta.snapshot_id}（来源={meta.primary_source}, 状态={meta.status}）"
             f"不满足正式回测完整性要求，禁止仅凭降级/价量快照生成正式盈亏报告{detail_suffix}。"
             "请恢复主源重拉完整快照或指定已有 VALID 快照。",
+        )
+
+    if unknown_caps or unverified_version:
+        reason_parts: list[str] = []
+        if unknown_caps:
+            reason_parts.append("、".join(unknown_caps))
+        if unverified_version:
+            ver_desc = "缺失" if meta.verification_version is None else f"v{meta.verification_version}"
+            reason_parts.append(
+                f"核验版本为 {ver_desc}（要求 >= v{SNAPSHOT_VERIFICATION_VERSION}）"
+            )
+        reason_text = "；".join(reason_parts)
+        raise DataIntegrityError(
+            sym,
+            None,
+            f"快照 {meta.snapshot_id}（来源={meta.primary_source}, 状态={meta.status}）"
+            f"属于旧版或核验状态未知的快照（{reason_text}），无法证明已完成除权参考价/复权因子、"
+            "公司行为关键日期及开市日完整性核验，禁止直接生成正式回测报告。"
+            "旧快照已保留供只读查看；请联网刷新重建（去掉 --offline，或执行 fetch / --refresh）生成新版快照后再离线复跑。",
         )
 
     if meta.start_date > start_date or meta.end_date < end_date:
@@ -280,8 +317,9 @@ class DataStore:
                     INSERT INTO snapshots (
                         snapshot_id, symbol, start_date, end_date, cutoff_date,
                         primary_source, fallback_used, degraded_notes, created_at, status,
-                        has_independent_calendar, has_corp_actions, has_security_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        has_independent_calendar, has_corp_actions, has_security_status,
+                        verification_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         sid,
@@ -297,6 +335,7 @@ class DataStore:
                         eff_has_cal,
                         eff_has_actions,
                         eff_has_status,
+                        SNAPSHOT_VERIFICATION_VERSION,
                     ],
                 )
 
@@ -404,6 +443,7 @@ class DataStore:
             has_independent_calendar=eff_has_cal,
             has_corp_actions=eff_has_actions,
             has_security_status=eff_has_status,
+            verification_version=SNAPSHOT_VERIFICATION_VERSION,
         )
 
     @staticmethod
@@ -426,11 +466,36 @@ class DataStore:
         conn = duckdb.connect(str(self.db_path), read_only=True)
         try:
             snap_cols = self._table_columns(conn, "snapshots")
-            has_cap_cols = {
+            has_all_verify_cols = {
                 "has_independent_calendar",
                 "has_corp_actions",
                 "has_security_status",
+                "verification_version",
             }.issubset(snap_cols)
+
+            if require_valid and not has_all_verify_cols:
+                return None
+
+            cal_expr = (
+                "has_independent_calendar"
+                if "has_independent_calendar" in snap_cols
+                else "CAST(NULL AS BOOLEAN)"
+            )
+            act_expr = (
+                "has_corp_actions"
+                if "has_corp_actions" in snap_cols
+                else "CAST(NULL AS BOOLEAN)"
+            )
+            st_expr = (
+                "has_security_status"
+                if "has_security_status" in snap_cols
+                else "CAST(NULL AS BOOLEAN)"
+            )
+            ver_expr = (
+                "verification_version"
+                if "verification_version" in snap_cols
+                else "CAST(NULL AS INTEGER)"
+            )
 
             clauses = ["symbol = ?"]
             params: list[object] = [sym]
@@ -443,24 +508,35 @@ class DataStore:
             if require_valid:
                 clauses.append("status = 'VALID'")
                 clauses.append("fallback_used = FALSE")
-                if has_cap_cols:
-                    clauses.append("has_independent_calendar = TRUE")
-                    clauses.append("has_corp_actions = TRUE")
-                    clauses.append("has_security_status = TRUE")
+                clauses.append("has_independent_calendar IS TRUE")
+                clauses.append("has_corp_actions IS TRUE")
+                clauses.append("has_security_status IS TRUE")
+                clauses.append("verification_version >= ?")
+                params.append(SNAPSHOT_VERIFICATION_VERSION)
 
-            order_sql = (
-                "ORDER BY CASE WHEN status = 'VALID' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
-                if prefer_valid
-                else "ORDER BY created_at DESC LIMIT 1"
-            )
-            select_caps = (
-                ", has_independent_calendar, has_corp_actions, has_security_status "
-                if has_cap_cols
-                else " "
-            )
+            if prefer_valid:
+                if has_all_verify_cols:
+                    order_sql = (
+                        "ORDER BY CASE "
+                        "WHEN status = 'VALID' AND fallback_used = FALSE "
+                        "AND has_independent_calendar IS TRUE "
+                        "AND has_corp_actions IS TRUE "
+                        "AND has_security_status IS TRUE "
+                        f"AND verification_version >= {SNAPSHOT_VERIFICATION_VERSION} THEN 0 "
+                        "WHEN status = 'VALID' THEN 1 "
+                        "ELSE 2 END, created_at DESC LIMIT 1"
+                    )
+                else:
+                    order_sql = (
+                        "ORDER BY CASE WHEN status = 'VALID' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
+                    )
+            else:
+                order_sql = "ORDER BY created_at DESC LIMIT 1"
+
             sql = (
                 "SELECT snapshot_id, symbol, start_date, end_date, cutoff_date, "
-                f"primary_source, fallback_used, degraded_notes, created_at, status{select_caps}"
+                "primary_source, fallback_used, degraded_notes, created_at, status, "
+                f"{cal_expr}, {act_expr}, {st_expr}, {ver_expr} "
                 f"FROM snapshots WHERE {' AND '.join(clauses)} "
                 f"{order_sql}"
             )
@@ -479,20 +555,31 @@ class DataStore:
         conn = duckdb.connect(str(self.db_path), read_only=True)
         try:
             snap_cols = self._table_columns(conn, "snapshots")
-            has_cap_cols = {
-                "has_independent_calendar",
-                "has_corp_actions",
-                "has_security_status",
-            }.issubset(snap_cols)
-            select_caps = (
-                ", has_independent_calendar, has_corp_actions, has_security_status"
-                if has_cap_cols
-                else ""
+            cal_expr = (
+                "has_independent_calendar"
+                if "has_independent_calendar" in snap_cols
+                else "CAST(NULL AS BOOLEAN)"
+            )
+            act_expr = (
+                "has_corp_actions"
+                if "has_corp_actions" in snap_cols
+                else "CAST(NULL AS BOOLEAN)"
+            )
+            st_expr = (
+                "has_security_status"
+                if "has_security_status" in snap_cols
+                else "CAST(NULL AS BOOLEAN)"
+            )
+            ver_expr = (
+                "verification_version"
+                if "verification_version" in snap_cols
+                else "CAST(NULL AS INTEGER)"
             )
             meta_row = conn.execute(
                 f"""
                 SELECT snapshot_id, symbol, start_date, end_date, cutoff_date,
-                       primary_source, fallback_used, degraded_notes, created_at, status{select_caps}
+                       primary_source, fallback_used, degraded_notes, created_at, status,
+                       {cal_expr}, {act_expr}, {st_expr}, {ver_expr}
                 FROM snapshots WHERE snapshot_id = ?
                 """,
                 [snapshot_id],
@@ -636,14 +723,11 @@ class DataStore:
     def _row_to_metadata(row: tuple) -> SnapshotMetadata:
         notes_raw = json.loads(row[7]) if row[7] else []
         fallback_used = bool(row[6])
-        if len(row) >= 13:
-            has_cal = bool(row[10])
-            has_act = bool(row[11])
-            has_st = bool(row[12])
-        else:
-            has_cal = not fallback_used
-            has_act = not fallback_used
-            has_st = not fallback_used
+        # 严禁将缺失列或迁移后 NULL 推定为已核验：统一保留 None 表示未知状态
+        has_cal = None if (len(row) <= 10 or row[10] is None) else bool(row[10])
+        has_act = None if (len(row) <= 11 or row[11] is None) else bool(row[11])
+        has_st = None if (len(row) <= 12 or row[12] is None) else bool(row[12])
+        ver = None if (len(row) <= 13 or row[13] is None) else int(row[13])
         return SnapshotMetadata(
             snapshot_id=str(row[0]),
             symbol=str(row[1]),
@@ -658,4 +742,5 @@ class DataStore:
             has_independent_calendar=has_cal,
             has_corp_actions=has_act,
             has_security_status=has_st,
+            verification_version=ver,
         )
