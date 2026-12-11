@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import time
 from typing import Any, Callable, Optional
+import uuid
 from zoneinfo import ZoneInfo
 
 import requests
@@ -648,15 +649,19 @@ def _publish_pool_and_raw(
     tmp_out.write_bytes(pool_bytes)
 
     backup_raw_dir: Optional[Path] = None
+    installed_new_raw = False
     if raw_dir.exists():
-        backup_raw_dir = out.parent / f".{raw_dir.name}.bak.{int(time.time() * 1000)}"
+        backup_raw_dir = out.parent / f".{raw_dir.name}.bak.{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         raw_dir.replace(backup_raw_dir)
     try:
         staging_raw_dir.replace(raw_dir)
+        installed_new_raw = True
         tmp_out.replace(out)
     except Exception:
         if tmp_out.exists():
             tmp_out.unlink(missing_ok=True)
+        if installed_new_raw and raw_dir.exists():
+            shutil.rmtree(raw_dir)
         if backup_raw_dir is not None and backup_raw_dir.exists() and not raw_dir.exists():
             backup_raw_dir.replace(raw_dir)
         raise
@@ -837,19 +842,19 @@ def fetch_and_freeze_pool(
             shutil.rmtree(staging_raw_dir, ignore_errors=True)
 
 
-def load_and_verify_pool(pool_path: str | Path) -> FrozenPool:
-    """加载冻结股票池 JSON 并校验 pool_id、数量与代码唯一性。"""
-    p = Path(pool_path)
-    if not p.exists() or not p.is_file():
-        raise FileNotFoundError(f"股票池文件不存在: {p}")
-
-    raw = json.loads(p.read_text(encoding="utf-8"))
+def parse_and_verify_pool_bytes(
+    pool_bytes: bytes,
+    *,
+    source_label: str = "<bytes>",
+) -> FrozenPool:
+    """从原始字节解析冻结股票池 JSON 并校验 pool_id、数量与代码唯一性。"""
+    raw = json.loads(pool_bytes.decode("utf-8"))
     if not isinstance(raw, dict):
-        raise PoolFetchError(f"股票池文件格式非法: {p}")
+        raise PoolFetchError(f"股票池文件格式非法: {source_label}")
 
     recorded_id = str(raw.get("pool_id") or "").strip()
     if not recorded_id:
-        raise PoolFetchError(f"股票池文件缺少 pool_id: {p}")
+        raise PoolFetchError(f"股票池文件缺少 pool_id: {source_label}")
 
     without_id = {k: v for k, v in raw.items() if k != "pool_id"}
     expected_id = compute_pool_id(without_id)
@@ -866,15 +871,15 @@ def load_and_verify_pool(pool_path: str | Path) -> FrozenPool:
         canon = _normalize_pool_code(raw_item_code)
         if raw_item_code != canon:
             raise PoolFetchError(
-                f"股票池条目代码 {raw_item_code!r} 非规范格式（期望 {canon!r}），拒绝在保留原 pool_id 下静默改写内容: {p}"
+                f"股票池条目代码 {raw_item_code!r} 非规范格式（期望 {canon!r}），拒绝在保留原 pool_id 下静默改写内容: {source_label}"
             )
         if canon in seen:
-            raise PoolFetchError(f"股票池包含重复代码 {canon}: {p}")
+            raise PoolFetchError(f"股票池包含重复代码 {canon}: {source_label}")
         seen.add(canon)
         _, default_board = classify_symbol_prefix(canon)
         if "board_prefix" in row and str(row["board_prefix"]) != default_board:
             raise PoolFetchError(
-                f"股票池条目 {canon} board_prefix={row['board_prefix']!r} 与代码前缀推断 {default_board!r} 不一致: {p}"
+                f"股票池条目 {canon} board_prefix={row['board_prefix']!r} 与代码前缀推断 {default_board!r} 不一致: {source_label}"
             )
         items.append(
             PoolItem(
@@ -895,7 +900,7 @@ def load_and_verify_pool(pool_path: str | Path) -> FrozenPool:
     actual_count = int(raw["actual_count"])
     if actual_count != len(items):
         raise PoolFetchError(
-            f"股票池 actual_count={actual_count} 与实际条目数 {len(items)} 不一致: {p}"
+            f"股票池 actual_count={actual_count} 与实际条目数 {len(items)} 不一致: {source_label}"
         )
 
     return FrozenPool(
@@ -916,3 +921,20 @@ def load_and_verify_pool(pool_path: str | Path) -> FrozenPool:
         },
         items=tuple(items),
     )
+
+
+def load_and_verify_pool_with_bytes(pool_path: str | Path) -> tuple[FrozenPool, bytes]:
+    """单次读取股票池文件字节，同时完成完整性校验并返回原始字节以供冻结。"""
+    p = Path(pool_path)
+    if not p.exists() or not p.is_file():
+        raise FileNotFoundError(f"股票池文件不存在: {p}")
+
+    raw_bytes = p.read_bytes()
+    pool = parse_and_verify_pool_bytes(raw_bytes, source_label=str(p))
+    return pool, raw_bytes
+
+
+def load_and_verify_pool(pool_path: str | Path) -> FrozenPool:
+    """加载冻结股票池 JSON 并校验 pool_id、数量与代码唯一性。"""
+    pool, _ = load_and_verify_pool_with_bytes(pool_path)
+    return pool

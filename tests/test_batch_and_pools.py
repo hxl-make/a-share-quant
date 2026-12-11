@@ -1205,3 +1205,399 @@ def test_batch_review_fixes_retry_binding_replay_diff_cli_resume_and_lock_init(t
             offline=True,
         )
     assert (race_dir / "pool_frozen.json").read_bytes() == frozen_a_bytes
+
+
+def _inproc_worker(**kwargs: Any) -> WorkerItemResult:
+    return run_batch_worker_item(
+        db_path=kwargs["db_path"],
+        symbol=kwargs["symbol"],
+        start_date=kwargs["start_date"],
+        end_date=kwargs["end_date"],
+        strategy_arg=kwargs["strategy_arg"],
+        strategy_file=kwargs["strategy_file"],
+        initial_cash=kwargs["initial_cash"],
+        slippage_ticks=kwargs["slippage_ticks"],
+        bound_snapshot_id=kwargs["bound_snapshot_id"],
+        reused_snapshot=kwargs["reused_snapshot"],
+        offline=kwargs["offline"],
+        write_detail_reports=kwargs["write_detail_reports"],
+        detail_output_dir=kwargs["detail_output_dir"],
+        socket_timeout=kwargs.get("socket_timeout", 30.0),
+    )
+
+
+def test_round2_consecutive_resume_and_timeout_preserve_reused_snapshot_binding(tmp_path: Path) -> None:
+    """复审第 1 项回归：失败/超时不得把 reused_snapshot 写回 False；连续恢复也不得重抓替换原绑定快照。"""
+    db_path = tmp_path / "db.duckdb"
+    store = DataStore(db_path)
+    bars = _make_sample_bars("600000.SH", trend="up_cross")
+    cal = [b.trade_date for b in bars]
+    start_d, end_d = bars[0].trade_date, bars[-1].trade_date
+    sec = SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10), None)
+    orig_meta = store.write_snapshot(
+        symbol="600000.SH",
+        start_date=start_d,
+        end_date=end_d,
+        bars=bars,
+        trading_calendar=cal,
+        corp_actions=[],
+        security_info=sec,
+        primary_source="baostock",
+        snapshot_id="original_cached_snapshot",
+    )
+
+    pool_path = tmp_path / "pool.json"
+    _write_test_pool(
+        pool_path,
+        [PoolItem("600000.SH", "600000", "浦发银行", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1)],
+    )
+
+    # 场景 A：已绑定 original_cached_snapshot (reused_snapshot=True) 且首轮超时，随后库恢复到不含该快照状态，
+    # 连续两次 --resume --retry-failed 在线运行都不得把 reused_snapshot 降级为 False，也不得调用 fetch_from_baostock。
+    run_dir = tmp_path / "run_timeout_lost"
+
+    def _timeout_worker(**kwargs):
+        assert kwargs["bound_snapshot_id"] == orig_meta.snapshot_id
+        assert kwargs["reused_snapshot"] is True
+        return WorkerItemResult(
+            code="600000.SH",
+            status="failed",
+            reason_code="failed_timeout",
+            reason_detail="模拟子进程超时",
+        )
+
+    s1 = run_batch(
+        run_dir=run_dir,
+        db_path=db_path,
+        pool_path=pool_path,
+        start_date=start_d,
+        end_date=end_d,
+        worker_runner=_timeout_worker,
+        request_interval=0.0,
+    )
+    assert s1.exit_code == 3
+    item_json_path = run_dir / "items" / "0001_600000_SH.json"
+    rec1 = json.loads(item_json_path.read_text(encoding="utf-8"))
+    assert rec1["bound_snapshot_id"] == "original_cached_snapshot"
+    assert rec1["reused_snapshot"] is True
+
+    # 模拟数据库恢复到不含 original_cached_snapshot 的空库
+    db_path.unlink()
+    DataStore(db_path).recover_and_verify()
+
+    with patch("aquant.runner.fetch_from_baostock") as mock_fetch:
+        s2 = run_batch(
+            run_dir=run_dir,
+            resume=True,
+            retry_failed=True,
+            offline=False,
+            worker_runner=_inproc_worker,
+            request_interval=0.0,
+        )
+        assert s2.exit_code == 3
+        assert mock_fetch.call_count == 0
+        rec2 = json.loads(item_json_path.read_text(encoding="utf-8"))
+        assert rec2["reason_code"] == "failed_data"
+        assert rec2["bound_snapshot_id"] == "original_cached_snapshot"
+        assert rec2["reused_snapshot"] is True
+
+        # 第二次连续 --resume --retry-failed（在线）仍必须拒抓，不得写入新行情
+        s3 = run_batch(
+            run_dir=run_dir,
+            resume=True,
+            retry_failed=True,
+            offline=False,
+            worker_runner=_inproc_worker,
+            request_interval=0.0,
+        )
+        assert s3.exit_code == 3
+        assert mock_fetch.call_count == 0
+        rec3 = json.loads(item_json_path.read_text(encoding="utf-8"))
+        assert rec3["reason_code"] == "failed_data"
+        assert rec3["reused_snapshot"] is True
+        assert not DataStore(db_path).has_snapshot("original_cached_snapshot")
+
+
+def test_round2_batch_single_read_freeze_against_concurrent_pool_replace(tmp_path: Path) -> None:
+    """复审第 2 项回归：解析校验与冻结使用同一次读取的池字节，并发替换源文件不影响 frozen 与回测一致性。"""
+    db_path = tmp_path / "db.duckdb"
+    store = DataStore(db_path)
+    bars_a = _make_sample_bars("600000.SH", trend="up_cross")
+    bars_b = _make_sample_bars("600036.SH", trend="down_cross")
+    cal = [b.trade_date for b in bars_a]
+    start_d, end_d = bars_a[0].trade_date, bars_a[-1].trade_date
+    store.write_snapshot(
+        symbol="600000.SH",
+        start_date=start_d,
+        end_date=end_d,
+        bars=bars_a,
+        trading_calendar=cal,
+        corp_actions=[],
+        security_info=SecurityInfo("600000.SH", "浦发银行", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10), None),
+        primary_source="baostock",
+    )
+    store.write_snapshot(
+        symbol="600036.SH",
+        start_date=start_d,
+        end_date=end_d,
+        bars=bars_b,
+        trading_calendar=cal,
+        corp_actions=[],
+        security_info=SecurityInfo("600036.SH", "招商银行", "SH", "STOCK", "MAINBOARD", date(2002, 4, 9), None),
+        primary_source="baostock",
+    )
+
+    pool_live = tmp_path / "live_pool.json"
+    pool_b_tmp = tmp_path / "pool_b.json"
+    pool_a = _write_test_pool(
+        pool_live,
+        [PoolItem("600000.SH", "600000", "浦发银行", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1)],
+    )
+    _write_test_pool(
+        pool_b_tmp,
+        [PoolItem("600036.SH", "600036", "招商银行", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1)],
+    )
+    pool_b_bytes = pool_b_tmp.read_bytes()
+
+    orig_read_bytes = Path.read_bytes
+    read_count = {"n": 0}
+
+    def _race_read_bytes(self_path: Path) -> bytes:
+        data = orig_read_bytes(self_path)
+        if self_path.resolve() == pool_live.resolve():
+            read_count["n"] += 1
+            if read_count["n"] == 1:
+                # 在首次读取后立即用新池原子替换源文件
+                tmp_swap = pool_live.with_suffix(".swap")
+                tmp_swap.write_bytes(pool_b_bytes)
+                tmp_swap.replace(pool_live)
+        return data
+
+    run_dir = tmp_path / "run_race"
+    with patch.object(Path, "read_bytes", _race_read_bytes):
+        summary = run_batch(
+            run_dir=run_dir,
+            db_path=db_path,
+            pool_path=pool_live,
+            start_date=start_d,
+            end_date=end_d,
+            offline=True,
+            request_interval=0.0,
+        )
+
+    assert read_count["n"] == 1
+    assert summary.exit_code == 0
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    frozen = load_and_verify_pool(run_dir / "pool_frozen.json")
+    assert manifest["pool_id"] == pool_a.pool_id
+    assert frozen.pool_id == pool_a.pool_id
+    assert [it.code for it in frozen.items] == ["600000.SH"]
+    rep = replay_batch(run_dir=run_dir)
+    assert rep.exit_code == 0
+
+
+def test_round2_pool_publish_json_failure_restores_old_raw_and_cleans_first_publish(tmp_path: Path) -> None:
+    """复审第 3 项回归：最终 JSON 发布失败时必须撤回已安装的新 raw 并恢复旧 raw 证据；首次发布失败也清理新 raw。"""
+    def _make_ths_session(start_code: int) -> MagicMock:
+        sess = MagicMock()
+        rows = [
+            {"code": f"{start_code + i:06d}", "name": f"测试股{i}", "order": i + 1}
+            for i in range(100)
+        ]
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"status_code": 0, "data": {"stock_list": rows}}
+        sess.request.return_value = resp
+        return sess
+
+    out_path = tmp_path / "ths.json"
+    raw_dir = tmp_path / "ths_raw"
+
+    # 1) 首次发布即在 tmp_out.replace(out) 失败：不得残留 ths.json 或 ths_raw
+    orig_replace = Path.replace
+
+    def _fail_json_replace(self_path: Path, target: Path) -> Path:
+        if Path(target) == out_path and self_path.name.endswith(".tmp"):
+            raise PermissionError("模拟最终 JSON replace 权限失败")
+        return orig_replace(self_path, target)
+
+    with patch.object(Path, "replace", _fail_json_replace):
+        with pytest.raises(PermissionError):
+            fetch_and_freeze_pool("ths", 100, out_path, session_factory=lambda: _make_ths_session(600000))
+    assert not out_path.exists()
+    assert not raw_dir.exists()
+
+    # 2) 先正常生成 v1 池与 v1 raw
+    v1_pool = fetch_and_freeze_pool("ths", 100, out_path, session_factory=lambda: _make_ths_session(600000))
+    v1_json_bytes = out_path.read_bytes()
+    v1_raw_bytes = (raw_dir / "ths_hot_day.json").read_bytes()
+
+    # 3) 刷新 v2 时在 tmp_out.replace(out) 抛 PermissionError：必须恢复 v1 raw 且不遗留 .bak 目录
+    with patch.object(Path, "replace", _fail_json_replace):
+        with pytest.raises(PermissionError):
+            fetch_and_freeze_pool("ths", 100, out_path, session_factory=lambda: _make_ths_session(600500))
+
+    assert out_path.read_bytes() == v1_json_bytes
+    assert (raw_dir / "ths_hot_day.json").read_bytes() == v1_raw_bytes
+    assert not list(tmp_path.glob(".ths_raw.bak.*"))
+    reloaded = load_and_verify_pool(out_path)
+    assert reloaded.pool_id == v1_pool.pool_id
+    assert hashlib.sha256((raw_dir / "ths_hot_day.json").read_bytes()).hexdigest() == (
+        reloaded.raw_response_hashes["ths_hot_day.json"]
+    )
+
+
+def test_round2_duckdb_numeric_overflow_is_failed_data_and_batch_continues(tmp_path: Path) -> None:
+    """复审第 4 项回归：个股数值越界（amount=1E99 / volume=2^63）归类 failed_data 并继续后续股票，不误停整批。"""
+    db_path = tmp_path / "db.duckdb"
+    bars_ok = _make_sample_bars("600036.SH", trend="up_cross")
+    start_d, end_d = bars_ok[0].trade_date, bars_ok[-1].trade_date
+    cal = [b.trade_date for b in bars_ok]
+
+    pool_path = tmp_path / "pool_overflow.json"
+    _write_test_pool(
+        pool_path,
+        [
+            PoolItem("600000.SH", "600000", "浦发越界", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1),
+            PoolItem("600001.SH", "600001", "邯郸越界", 2, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=2),
+            PoolItem("600036.SH", "600036", "招商银行", 3, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=3),
+        ],
+    )
+
+    def _mock_fetch(sym: str, s_date: date, e_date: date, socket_timeout: float = 30.0) -> BaoStockFetchResult:
+        if sym == "600000.SH":
+            bad_bars = _make_sample_bars(sym, trend="flat")
+            b0 = bad_bars[0]
+            bad_bars[0] = DailyBar(
+                symbol=b0.symbol,
+                trade_date=b0.trade_date,
+                open=b0.open,
+                high=b0.high,
+                low=b0.low,
+                close=b0.close,
+                preclose=b0.preclose,
+                volume=b0.volume,
+                amount=Decimal("1E99"),
+            )
+            return BaoStockFetchResult(
+                security_info=SecurityInfo(sym, "浦发越界", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10), None),
+                bars=tuple(bad_bars),
+                trading_calendar=tuple(cal),
+                corp_actions=(),
+            )
+        if sym == "600001.SH":
+            bad_bars = _make_sample_bars(sym, trend="flat")
+            b0 = bad_bars[0]
+            bad_bars[0] = DailyBar(
+                symbol=b0.symbol,
+                trade_date=b0.trade_date,
+                open=b0.open,
+                high=b0.high,
+                low=b0.low,
+                close=b0.close,
+                preclose=b0.preclose,
+                volume=9223372036854775808,
+                amount=b0.amount,
+            )
+            return BaoStockFetchResult(
+                security_info=SecurityInfo(sym, "邯郸越界", "SH", "STOCK", "MAINBOARD", date(1998, 1, 22), None),
+                bars=tuple(bad_bars),
+                trading_calendar=tuple(cal),
+                corp_actions=(),
+            )
+        return BaoStockFetchResult(
+            security_info=SecurityInfo(sym, "招商银行", "SH", "STOCK", "MAINBOARD", date(2002, 4, 9), None),
+            bars=tuple(bars_ok),
+            trading_calendar=tuple(cal),
+            corp_actions=(),
+        )
+
+    run_dir = tmp_path / "run_overflow"
+    with patch("aquant.runner.fetch_from_baostock", side_effect=_mock_fetch):
+        summary = run_batch(
+            run_dir=run_dir,
+            db_path=db_path,
+            pool_path=pool_path,
+            start_date=start_d,
+            end_date=end_d,
+            offline=False,
+            worker_runner=_inproc_worker,
+            request_interval=0.0,
+        )
+
+    assert summary.exit_code == 3
+    assert summary.success_count == 1
+    assert summary.failed_count == 2
+    assert summary.pending_count == 0
+    r1 = json.loads((run_dir / "items" / "0001_600000_SH.json").read_text(encoding="utf-8"))
+    r2 = json.loads((run_dir / "items" / "0002_600001_SH.json").read_text(encoding="utf-8"))
+    r3 = json.loads((run_dir / "items" / "0003_600036_SH.json").read_text(encoding="utf-8"))
+    assert r1["status"] == "failed" and r1["reason_code"] == "failed_data" and "amount" in r1["reason_detail"]
+    assert r2["status"] == "failed" and r2["reason_code"] == "failed_data" and "volume" in r2["reason_detail"]
+    assert r3["status"] == "success"
+
+    # 同时验证绕过内存预检查时，DuckDB 原生 ConversionException 也会在事务回滚后转为 DataIntegrityError，库保持健康
+    with patch("aquant.data.store._validate_decimal_field"):
+        with pytest.raises(DataIntegrityError, match="ConversionException"):
+            DataStore(db_path).write_snapshot(
+                symbol="600000.SH",
+                start_date=start_d,
+                end_date=end_d,
+                bars=_mock_fetch("600000.SH", start_d, end_d).bars,
+                trading_calendar=cal,
+                corp_actions=(),
+                security_info=SecurityInfo("600000.SH", "浦发越界", "SH", "STOCK", "MAINBOARD", date(1999, 11, 10), None),
+                primary_source="baostock",
+            )
+
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        conn.close()
+
+
+def test_round2_baostock_login_rate_limit_pauses_immediately_without_retry(tmp_path: Path) -> None:
+    """复审第 5 项回归：bs.login 返回 429/too many requests 必须立即抛 SourceRateLimitError 并暂停整批，0 重试。"""
+    login_resp = MagicMock(error_code="429", error_msg="too many requests")
+
+    with (
+        patch("aquant.data.baostock_src.bs.login", return_value=login_resp) as mock_login,
+        patch("aquant.data.baostock_src.time.sleep") as mock_sleep,
+    ):
+        with pytest.raises(SourceRateLimitError, match="429"):
+            fetch_from_baostock("600000.SH", date(2024, 1, 2), date(2024, 1, 31))
+        assert mock_login.call_count == 1
+        assert mock_sleep.call_count == 0
+
+    pool_path = tmp_path / "pool_rl.json"
+    _write_test_pool(
+        pool_path,
+        [
+            PoolItem("600000.SH", "600000", "浦发银行", 1, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=1),
+            PoolItem("600036.SH", "600036", "招商银行", 2, "ths", "2026-12-11T14:00:00+08:00", "hot", "hot_rank", "MAINBOARD", source_rank=2),
+        ],
+    )
+    run_dir = tmp_path / "run_login_rl"
+    db_path = tmp_path / "db_rl.duckdb"
+    with (
+        patch("aquant.data.baostock_src.bs.login", return_value=login_resp) as mock_login,
+        patch("aquant.data.baostock_src.time.sleep") as mock_sleep,
+    ):
+        summary = run_batch(
+            run_dir=run_dir,
+            db_path=db_path,
+            pool_path=pool_path,
+            start_date=date(2024, 1, 2),
+            end_date=date(2024, 1, 31),
+            offline=False,
+            worker_runner=_inproc_worker,
+            request_interval=0.0,
+        )
+        assert mock_login.call_count == 1
+        assert mock_sleep.call_count == 0
+
+    assert summary.exit_code == 4
+    assert summary.pending_count == 2
+    assert summary.failed_count == 0
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "paused"

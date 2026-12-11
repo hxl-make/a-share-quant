@@ -20,10 +20,12 @@ import time
 from typing import Any, Callable, Iterator, Optional
 import uuid
 
+import duckdb
+
 from aquant import ENGINE_VERSION
 from aquant.config import AquantError, DEFAULT_INITIAL_CASH, classify_symbol_prefix, normalize_symbol
 from aquant.data.store import DataStore
-from aquant.pools import FrozenPool, PoolItem, load_and_verify_pool
+from aquant.pools import FrozenPool, PoolItem, load_and_verify_pool, load_and_verify_pool_with_bytes
 from aquant.report.batch_html import BATCH_REPORT_VERSION, generate_batch_reports
 from aquant.runner import WorkerItemResult, resolve_strategy, run_batch_worker_item
 
@@ -473,8 +475,7 @@ def run_batch(
         if start_date > end_date:
             raise BatchConfigError(f"开始日期 ({start_date}) 不能晚于结束日期 ({end_date})。")
 
-        pool = load_and_verify_pool(pool_path)
-        pool_raw_bytes = Path(pool_path).read_bytes()
+        pool, pool_raw_bytes = load_and_verify_pool_with_bytes(pool_path)
         norm_db = Path(db_path or "data/aquant.duckdb").resolve()
         start_d = start_date
         end_d = end_date
@@ -702,17 +703,27 @@ def run_batch(
                         batch_status = "paused"
                         break
 
+                    persisted_snapshot_id = wres.snapshot_id or existing_committed
+                    persisted_reused = bool(reused) or bool(wres.reused_snapshot) or bool(existing_committed)
+                    if not persisted_reused and bound_id and wres.status == "failed" and store.exists():
+                        try:
+                            if store.has_snapshot(bound_id):
+                                persisted_reused = True
+                                persisted_snapshot_id = persisted_snapshot_id or bound_id
+                        except duckdb.Error:
+                            pass
+
                     rec.update(
                         {
                             "status": wres.status,
                             "reason_code": wres.reason_code,
                             "reason_detail": wres.reason_detail,
                             "security_name": wres.security_name or rec.get("security_name", ""),
-                            "snapshot_id": wres.snapshot_id,
-                            "snapshot_source": wres.snapshot_source,
-                            "snapshot_created_at": wres.snapshot_created_at,
-                            "snapshot_cutoff_date": wres.snapshot_cutoff_date,
-                            "reused_snapshot": wres.reused_snapshot,
+                            "snapshot_id": persisted_snapshot_id,
+                            "snapshot_source": wres.snapshot_source or rec.get("snapshot_source", ""),
+                            "snapshot_created_at": wres.snapshot_created_at or rec.get("snapshot_created_at", ""),
+                            "snapshot_cutoff_date": wres.snapshot_cutoff_date or rec.get("snapshot_cutoff_date", ""),
+                            "reused_snapshot": persisted_reused,
                             "net_return": wres.net_return,
                             "annualized_return": wres.annualized_return,
                             "max_drawdown": wres.max_drawdown,

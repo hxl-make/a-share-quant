@@ -219,8 +219,7 @@ def _fetch_once(
         socket.setdefaulttimeout(socket_timeout)
     try:
         lg = bs.login()
-        if lg.error_code != "0":
-            raise TransientSourceError(f"BaoStock 登录失败: {lg.error_code} {lg.error_msg}")
+        _raise_if_result_error(lg, "login", "登录响应")
 
         try:
             # 1) 证券基础信息
