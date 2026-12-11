@@ -192,6 +192,35 @@ class DataStore:
     def exists(self) -> bool:
         return self.db_path.exists()
 
+    def has_snapshot(self, snapshot_id: str) -> bool:
+        """只读检查指定 snapshot_id 是否已完整提交到 DuckDB。"""
+        if not self.db_path.exists():
+            return False
+        conn = duckdb.connect(str(self.db_path), read_only=True)
+        try:
+            cols = self._table_columns(conn, "snapshots")
+            if "snapshot_id" not in cols:
+                return False
+            row = conn.execute(
+                "SELECT 1 FROM snapshots WHERE snapshot_id = ? LIMIT 1",
+                [snapshot_id],
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def recover_and_verify(self) -> int:
+        """父进程在无子进程写锁冲突且持有库级排他锁时，完成 WAL 恢复与只读核验。"""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = duckdb.connect(str(self.db_path), read_only=False)
+        try:
+            init_schema(conn)
+            conn.execute("CHECKPOINT")
+            row = conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
     def write_snapshot(
         self,
         symbol: str,

@@ -7,6 +7,8 @@ from typing import Optional
 
 from aquant.config import (
     DataIntegrityError,
+    SourceRateLimitError,
+    TransientSourceError,
     UnsupportedScopeError,
     classify_symbol_prefix,
     normalize_symbol,
@@ -24,6 +26,7 @@ def fetch_and_freeze_snapshot(
     start_date: date,
     end_date: date,
     allow_tencent_fallback: bool = True,
+    snapshot_id: Optional[str] = None,
 ) -> SnapshotBundle:
     """联网拉取并冻结新快照（BaoStock 主源；失败时仅在允许降级时保存 DEGRADED 价量备用快照）。
 
@@ -49,12 +52,13 @@ def fetch_and_freeze_snapshot(
             primary_source="baostock",
             fallback_used=False,
             degraded_notes=bs_res.warnings,
+            snapshot_id=snapshot_id,
             has_independent_calendar=True,
             has_corp_actions=True,
             has_security_status=True,
         )
         return store.load_snapshot(meta.snapshot_id)
-    except UnsupportedScopeError:
+    except (UnsupportedScopeError, SourceRateLimitError):
         raise
     except Exception as primary_err:
         if not allow_tencent_fallback:
@@ -85,6 +89,7 @@ def fetch_and_freeze_snapshot(
             primary_source="tencent_fallback",
             fallback_used=True,
             degraded_notes=notes,
+            snapshot_id=snapshot_id,
             has_independent_calendar=False,
             has_corp_actions=False,
             has_security_status=False,
@@ -101,6 +106,7 @@ def load_or_fetch_snapshot(
     offline: bool = False,
     refresh: bool = False,
     require_valid: bool = True,
+    allow_fetch_missing_snapshot_id: bool = False,
 ) -> SnapshotBundle:
     """按指定快照 / 离线优先 / 按需联网拉取策略加载冻结快照，并核对标的与日期覆盖。"""
     sym = normalize_symbol(symbol)
@@ -109,6 +115,23 @@ def load_or_fetch_snapshot(
     validate_v01_security_scope(sym)
 
     if snapshot_id:
+        if allow_fetch_missing_snapshot_id and not store.has_snapshot(snapshot_id):
+            if offline:
+                raise FileNotFoundError(
+                    f"离线模式找不到预绑定快照 {snapshot_id}（标的 {sym}，数据库: {store.db_path}）。"
+                )
+            bundle = fetch_and_freeze_snapshot(
+                store,
+                sym,
+                start_date,
+                end_date,
+                allow_tencent_fallback=not require_valid,
+                snapshot_id=snapshot_id,
+            )
+            if require_valid:
+                validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
+            return bundle
+
         bundle = store.load_snapshot(snapshot_id)
         if require_valid:
             validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
@@ -168,12 +191,16 @@ def load_or_fetch_snapshot(
         if require_valid:
             validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
         return bundle
+    except (UnsupportedScopeError, SourceRateLimitError):
+        raise
     except Exception as fetch_err:
         if cached_valid is not None:
             bundle = store.load_snapshot(cached_valid.snapshot_id)
             if require_valid:
                 validate_snapshot_for_backtest(bundle, sym, start_date, end_date)
             return bundle
+        if isinstance(fetch_err, (TransientSourceError, DataIntegrityError)):
+            raise
         if require_valid:
             extra_hint = ""
             if cached_any is not None:

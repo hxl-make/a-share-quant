@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import socket
 import time
 from typing import Optional, Sequence
 
@@ -12,6 +13,9 @@ import baostock as bs
 
 from aquant.config import (
     DataIntegrityError,
+    SourceRateLimitError,
+    TransientSourceError,
+    UnsupportedScopeError,
     classify_symbol_prefix,
     normalize_symbol,
     round_price,
@@ -74,8 +78,13 @@ def fetch_from_baostock(
     end_date: date,
     max_retries: int = 2,
     backoff_seconds: float = 1.5,
+    socket_timeout: Optional[float] = 30.0,
 ) -> BaoStockFetchResult:
-    """使用 BaoStock 匿名会话拉取单标的原始日线、日历、基础信息与分红送转数据。"""
+    """使用 BaoStock 匿名会话拉取单标的原始日线、日历、基础信息与分红送转数据。
+
+    注意：仅对短暂网络/连接/查询错误做有界重试；UnsupportedScopeError、DataIntegrityError
+    与 SourceRateLimitError 立即上抛，绝不无谓重试等待并吞掉原始异常类别。
+    """
     sym = normalize_symbol(canonical_symbol)
     bs_code = to_baostock_code(sym)
     start_str = start_date.isoformat()
@@ -84,31 +93,51 @@ def fetch_from_baostock(
     last_exc: Optional[Exception] = None
     for attempt in range(max_retries + 1):
         try:
-            return _fetch_once(sym, bs_code, start_date, end_date, start_str, end_str)
-        except Exception as exc:
+            return _fetch_once(
+                sym,
+                bs_code,
+                start_date,
+                end_date,
+                start_str,
+                end_str,
+                socket_timeout=socket_timeout,
+            )
+        except (UnsupportedScopeError, DataIntegrityError, SourceRateLimitError):
+            raise
+        except TransientSourceError as exc:
             last_exc = exc
             if attempt < max_retries:
                 time.sleep(backoff_seconds * (2**attempt))
+        except Exception as exc:
+            last_exc = TransientSourceError(f"BaoStock 拉取 {sym} ({start_str}..{end_str}) 网络/通信异常: {exc}")
+            if attempt < max_retries:
+                time.sleep(backoff_seconds * (2**attempt))
 
-    raise RuntimeError(f"BaoStock 拉取 {sym} ({start_str}..{end_str}) 失败: {last_exc}") from last_exc
+    if isinstance(last_exc, TransientSourceError):
+        raise last_exc
+    raise TransientSourceError(f"BaoStock 拉取 {sym} ({start_str}..{end_str}) 失败: {last_exc}") from last_exc
 
 
 def _consume_result_rows(rs: object, query_name: str) -> list[dict[str, str]]:
     """安全遍历 BaoStock ResultData：同时检查初始错误与分页迭代中途/结束后的 error_code。"""
-    if getattr(rs, "error_code", None) != "0":
-        raise RuntimeError(
-            f"BaoStock {query_name} 失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
+    err_code = getattr(rs, "error_code", None)
+    err_msg = str(getattr(rs, "error_msg", "") or "")
+    if err_code != "0":
+        if "频繁" in err_msg or "429" in err_msg or "403" in err_msg:
+            raise SourceRateLimitError(f"BaoStock {query_name} 触发限流: {err_code} {err_msg}")
+        raise TransientSourceError(
+            f"BaoStock {query_name} 失败: {err_code} {err_msg}"
         )
     rows: list[dict[str, str]] = []
     while rs.next():  # type: ignore[attr-defined]
         if getattr(rs, "error_code", None) != "0":
-            raise RuntimeError(
+            raise TransientSourceError(
                 f"BaoStock {query_name} 迭代中途失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
             )
         rows.append(dict(zip(rs.fields, rs.get_row_data())))  # type: ignore[attr-defined]
     # ResultData.next() 在翻页失败时会改写 error_code 并返回 False
     if getattr(rs, "error_code", None) != "0":
-        raise RuntimeError(
+        raise TransientSourceError(
             f"BaoStock {query_name} 翻页迭代失败: {getattr(rs, 'error_code', '')} {getattr(rs, 'error_msg', '')}"
         )
     return rows
@@ -121,35 +150,45 @@ def _fetch_once(
     end_date: date,
     start_str: str,
     end_str: str,
+    socket_timeout: Optional[float] = 30.0,
 ) -> BaoStockFetchResult:
-    lg = bs.login()
-    if lg.error_code != "0":
-        raise RuntimeError(f"BaoStock 登录失败: {lg.error_code} {lg.error_msg}")
-
+    prev_timeout = socket.getdefaulttimeout()
+    if socket_timeout is not None:
+        socket.setdefaulttimeout(socket_timeout)
     try:
-        # 1) 证券基础信息
-        sec_info = _query_security_info(sym, bs_code)
+        lg = bs.login()
+        if lg.error_code != "0":
+            raise TransientSourceError(f"BaoStock 登录失败: {lg.error_code} {lg.error_msg}")
 
-        # 2) 交易所交易日历
-        cal_dates = _query_trade_calendar(start_str, end_str)
+        try:
+            # 1) 证券基础信息
+            sec_info = _query_security_info(sym, bs_code)
 
-        # 3) 原始不复权日线（adjustflag="3"）
-        bars = _query_raw_bars(sym, bs_code, start_str, end_str)
+            # 2) 交易所交易日历
+            cal_dates = _query_trade_calendar(start_str, end_str)
 
-        # 4) 分红送转公司行为 + 全历史后复权因子单次步进校验（不吞错误、不伪造日期）
-        corp_actions, action_warnings = _query_corp_actions(
-            sym, bs_code, start_date, end_date, bars=bars
-        )
+            # 3) 原始不复权日线（adjustflag="3"）
+            bars = _query_raw_bars(sym, bs_code, start_str, end_str)
 
-        return BaoStockFetchResult(
-            security_info=sec_info,
-            bars=tuple(bars),
-            trading_calendar=tuple(cal_dates),
-            corp_actions=tuple(corp_actions),
-            warnings=tuple(action_warnings),
-        )
+            # 4) 分红送转公司行为 + 全历史后复权因子单次步进校验（不吞错误、不伪造日期）
+            corp_actions, action_warnings = _query_corp_actions(
+                sym, bs_code, start_date, end_date, bars=bars
+            )
+
+            return BaoStockFetchResult(
+                security_info=sec_info,
+                bars=tuple(bars),
+                trading_calendar=tuple(cal_dates),
+                corp_actions=tuple(corp_actions),
+                warnings=tuple(action_warnings),
+            )
+        finally:
+            try:
+                bs.logout()
+            except Exception:
+                pass
     finally:
-        bs.logout()
+        socket.setdefaulttimeout(prev_timeout)
 
 
 def _query_security_info(sym: str, bs_code: str) -> SecurityInfo:
