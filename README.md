@@ -55,13 +55,22 @@ python -m aquant fetch --symbol 600000.SH --start 2023-11-01 --end 2024-03-29
 # 运行指定区间与策略的回测
 python -m aquant backtest --symbol 600000.SH --start 2023-11-01 --end 2024-03-29 --strategy ma_cross
 
-# v0.2：拉取并冻结股票池（同花顺日榜前100 / 东财人气前100 / 热门100+随机科技900共1000只）
+# v0.2：拉取并冻结股票池（同花顺日榜前100 / 东财人气前100 / 热门100+随机科技900 / 历史沪深300成分）
 python -m aquant pool-fetch --source ths --limit 100 --output pools/ths_100.json
 python -m aquant pool-fetch --source eastmoney --limit 100 --output pools/em_100.json
 python -m aquant pool-fetch --source hot100_tech900 --hot-source ths --seed 20261211 --output pools/hot100_tech900.json
+python -m aquant pool-fetch --source hs300 --as-of 2025-12-31 --output pools/hs300_20251231.json
+
+# v0.2：盘前 20 日波动率选股（annual_lowvol20_ma_cross_v1，截止于 --start 前最后一个交易日）
+python -m aquant --db data/aquant.duckdb select --pool pools/hs300_20251231.json --start 2026-01-01 --output-dir runs/hs300-2026-sel
 
 # v0.2：执行批量串行回测（独立子进程隔离、断点续跑、汇总 HTML/CSV）
 python -m aquant --db data/aquant.duckdb batch --pool pools/hot100_tech900.json --start 2025-01-01 --end 2025-12-31 --strategy ma_cross --run-dir runs/combo-2025
+python -m aquant --db data/aquant.duckdb batch --pool pools/hs300_20251231.json --start 2026-01-01 --end 2026-11-30 --strategy ma_cross --run-dir runs/hs300-2026-base
+python -m aquant --db data/aquant.duckdb batch --pool pools/hs300_20251231.json --start 2026-01-01 --end 2026-11-30 --strategy annual_lowvol20_ma_cross_v1 --selection-file runs/hs300-2026-sel/selection.json --run-dir runs/hs300-2026-lowvol20
+
+# v0.2：对比 ma_cross 基线与 annual_lowvol20_ma_cross_v1 批量结果并校验入选股逐笔一致性（输出 HTML / CSV / Markdown / JSON）
+python -m aquant compare-lowvol20 --baseline-run runs/hs300-2026-base --lowvol-run runs/hs300-2026-lowvol20 --selection runs/hs300-2026-sel/selection.json --output-dir reports/hs300-2026-cmp
 
 # v0.2：中断或限流暂停后断点续跑（显式重试失败项可追加 --retry-failed）
 python -m aquant batch --resume runs/combo-2025
@@ -74,6 +83,48 @@ pytest -v
 ```
 
 生成的离线报告与 CSV 明细默认保存在 `reports/` 目录（单文件 HTML，零外链依赖，断网可直接打开）。
+
+### Issue #11 两期验证
+
+下载 [两期报表目录](docs/reports/issue11_lowvol20/) 后打开 `index.html`。每期包含独立 HTML、选股清单、逐股双策略对照和分组汇总。CSV 的收益、回撤和覆盖率使用小数，金额单位为元。每股独立本金 10 万元，未入选可交易组按基线记账，全池含现金口径按未入选账户收益为零记账。
+
+总览和分报告均内嵌 SVG，断网可看。移动指针、轻触图形或用左右方向键读取数值，点击图例可单独隐藏和恢复曲线。下表链接可直接预览，原始数据保留未舍入值。
+
+|期间|曲线预览|逐日组合净值|逐股净收益分布|
+|---|---|---|---|
+|2025 年成功子池|[两张图](docs/reports/issue11_lowvol20/preview_2025.png)|[243 个交易日](docs/reports/issue11_lowvol20/2025_portfolio_nav.csv)|[五组排序](docs/reports/issue11_lowvol20/2025_return_distribution.csv)|
+|2026 年沪深 300，截至 11 月 30 日|[两张图](docs/reports/issue11_lowvol20/preview_2026_hs300.png)|[219 个交易日](docs/reports/issue11_lowvol20/2026_hs300_portfolio_nav.csv)|[五组排序](docs/reports/issue11_lowvol20/2026_hs300_return_distribution.csv)|
+
+组合净值为当日组内账户总权益除以期初本金总额。期初等权，期间不再平衡。基线和低波动含现金组使用相同的可比池，第三条线展示未入选可交易组单独运行基线的结果。期末净值减 1 对应各组平均净收益。分布图另外展示入选组与超阈值子组。组内按净收益升序排列，同收益按代码排序。百分位为（名次减 1）除以（组内股数减 1），仅一只时取 50%。曲线在相邻样本间线性插值。
+
+重新运行 `compare-lowvol20` 或 `deliver-lowvol20` 时，保留批次清单中记录的 DuckDB 和绑定快照。生成器离线重放并核对账本摘要、交易日和期末净值。快照缺失或校验不符会停止生成。查看已生成的 HTML 无需数据库。
+
+在总览或 [2025 年分报告](docs/reports/issue11_lowvol20/2025_comparison_report.html) 里点“查原始 1,000 只及跳过、失败原因”，可按代码、名称、原因或状态检索，也可下载 [1,000 行原始扫描全表](docs/reports/issue11_lowvol20/2025_original_scan.csv)。原始扫描有 351 只成功、647 只跳过、2 只失败。跳过和失败的 649 只保留[原始记录](docs/reports/issue11_lowvol20/inputs/original_scan_2025_nonsuccess_649.csv)的排名与完整原因，复跑数据留空。只有成功的 351 只计入双策略比较，点击代码可跳到对应业绩。这些股票缺少原始池排名，故全表的 `pool_rank` 留空，`rerun_rank` 对应 351 行逐股对照表的复跑序号。
+
+复跑时固定使用目录中 `inputs/` 的股票池与名单。2025 年的 351 只来自 [Issue #8](https://github.com/hxl-make/a-share-quant/issues/8) 成功表，原池取自 2026-12-11 的榜单，有前视和幸存者偏差。2026 年使用 2025-12-31 查询的沪深 300 成分。下例用同一个 DuckDB 保存每股快照。首次运行会取数，已有完整快照时可在两次 `batch` 后追加 `--offline`。批次完成后，`--replay` 将按绑定的快照重新计算并核对逐笔及每日净值摘要。
+
+```powershell
+$proof = 'docs/reports/issue11_lowvol20/inputs'
+foreach ($year in 2025, 2026) {
+    $start = "$year-01-01"
+    $end = if ($year -eq 2025) { '2025-12-31' } else { '2026-11-30' }
+    $pool = "$proof/$year-pool.json"
+    $selection = "$proof/$year-selection.json"
+    python -m aquant batch --pool $pool --start $start --end $end --strategy ma_cross --run-dir "runs/$year-base"
+    python -m aquant batch --pool $pool --start $start --end $end --strategy annual_lowvol20_ma_cross_v1 --selection-file $selection --run-dir "runs/$year-low"
+    python -m aquant batch --replay "runs/$year-base" --offline
+    python -m aquant batch --replay "runs/$year-low" --offline
+}
+python -m aquant deliver-lowvol20 --base-2025 runs/2025-base --lowvol-2025 runs/2025-low --sel-2025 "$proof/2025-selection.json" --base-2026 runs/2026-base --lowvol-2026 runs/2026-low --sel-2026 "$proof/2026-selection.json" --original-scan-2025 "$proof/original_scan_2025_nonsuccess_649.csv" --output-dir reports/issue11
+```
+
+如需重新选股，按上文 `select` 命令使用相同母池和起始日期，比较按代码升序、每行 LF（含末行换行）的 SHA-256。新的抓取时间和行情快照会产生新的名单 ID。两组对照必须使用同一母池、同一参数、相同的逐股快照，并将低波动批次实际使用的名单传给比较命令。
+
+原始跳过和失败记录来自 [Issue #11 提供的文件](https://github.com/hxl-make/a-share-quant/blob/f7dd161cf40b833e05db8226e050c080208f1800/data/original_scan_2025_nonsuccess_649.csv)。`--original-scan-2025` 会核对该文件的 SHA-256、成功股代码与分段以及合并后的计数。其他样本不传此参数。若另有原始完整批次的 `summary.csv`，可独立核对成功股各项业绩并导出非成功记录。
+
+```powershell
+python tools/verify_issue8_scan.py --summary runs/combo1000-2025/summary.csv --comparison docs/reports/issue11_lowvol20/2025_per_stock_comparison.csv --output reports/2025_original_exclusions.csv
+```
 
 ---
 
@@ -102,13 +153,15 @@ a-share-quant/
 ├── run_demo.bat                 # Windows 一键启动脚本
 ├── docs/
 │   ├── brief.md                 # 立项简报与硬性约束
-│   └── workflow.md              # 协作规范
+│   ├── workflow.md              # 协作规范
+│   └── reports/issue11_lowvol20/ # 两期 HTML 报表、逐股 CSV 与冻结名单
 ├── src/aquant/
 │   ├── cli.py                   # CLI 入口（demo / fetch / backtest / pool-fetch / batch）
 │   ├── config.py                # 按成交日生效的费率表与沪深主板白名单校验
 │   ├── models.py                # Decimal 精确领域模型
-│   ├── pools.py                 # 同花顺/东财 Top100 与 热门100+随机科技900 股票池拉取与校验
+│   ├── pools.py                 # 同花顺/东财 Top100、热门100+随机科技900 与历史沪深300 股票池拉取与校验
 │   ├── runner.py                # 共用单股回测与生命周期/异常分类执行器
+│   ├── selection.py             # 盘前 20 日低波动选股器（annual_lowvol20_ma_cross_v1）与基线对比验收
 │   ├── batch.py                 # 串行子进程批量调度、排他锁、WAL恢复、断点续跑与离线复现
 │   ├── data/
 │   │   ├── schema.py            # DuckDB 表结构
@@ -124,17 +177,20 @@ a-share-quant/
 │   │   └── adjust.py            # 信号日对齐无前视连续价构造
 │   ├── strategies/
 │   │   ├── base.py              # 策略协议与注册表
-│   │   └── ma_cross.py          # v0.1 示例策略：MA5/MA20 交叉 + 8% 止损
+│   │   ├── ma_cross.py          # v0.1 示例策略：MA5/MA20 交叉 + 8% 止损
+│   │   └── annual_lowvol20_ma_cross.py # v0.2 盘前20日低波动选股 + ma_cross 策略
 │   └── report/
 │       ├── metrics.py           # 绩效指标（无成交/零波动返回 None -> 无可用值）
 │       ├── html.py              # 单股离线 HTML 报告与 CSV 导出
-│       └── batch_html.py        # 批量汇总离线 HTML 与 UTF-8 CSV 报告
+│       ├── batch_html.py        # 批量汇总离线 HTML 与 UTF-8 CSV 报告
+│       └── lowvol20_html.py     # annual_lowvol20_ma_cross_v1 对比与样本外验收 HTML / CSV 报表
 └── tests/
     ├── test_tax_switch.py       # 验收 1：跨 2023-08-28 印花税切换逐分对账（29,968.60 元）
     ├── test_rules_and_div.py    # 验收 2：T+1、部分可卖、零股、停牌、封板滑点、浦发分红 321 元与范围护栏
     ├── test_no_lookahead.py     # 验收 3：逐日截断、未来扰动不变性、双拆股价格尺度一致性
     ├── test_store_and_report.py # 存储只读快照、离线复跑一致性、降级源与离线 HTML 验收
-    └── test_batch_and_pools.py  # v0.2 股票池、坏股隔离、3崩溃点恢复、超时WAL、排序与离线复现验收
+    ├── test_batch_and_pools.py  # v0.2 股票池、坏股隔离、3崩溃点恢复、超时WAL、排序与离线复现验收
+    └── test_selection_and_lowvol20.py # v0.2 盘前低波动选股、HS300 池、一致断言与 HTML/CSV 交付报表测试
 ```
 
 ---

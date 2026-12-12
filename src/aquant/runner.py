@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
 import errno
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Optional
 
@@ -47,21 +49,23 @@ def filter_bundle_window(
 def resolve_strategy(
     strategy_arg: Optional[str],
     strategy_file: Optional[str] = None,
+    strategy_kwargs: Optional[dict[str, Any]] = None,
 ) -> Strategy:
     """按注册名称或单文件路径解析策略实例（支持自动发现与 --strategy-file）。"""
     discover_strategies()
+    kwargs = dict(strategy_kwargs or {})
     if strategy_file:
-        return load_strategy_from_file(strategy_file, strategy_name=strategy_arg)
+        return load_strategy_from_file(strategy_file, strategy_name=strategy_arg, **kwargs)
 
     if strategy_arg:
         candidate_path = Path(strategy_arg)
         if strategy_arg.lower().endswith(".py") or (
             candidate_path.exists() and candidate_path.is_file()
         ):
-            return load_strategy_from_file(candidate_path)
-        return get_strategy(strategy_arg)
+            return load_strategy_from_file(candidate_path, **kwargs)
+        return get_strategy(strategy_arg, **kwargs)
 
-    return get_strategy("ma_cross")
+    return get_strategy("ma_cross", **kwargs)
 
 
 def run_single_backtest(
@@ -199,7 +203,7 @@ def classify_lifecycle_skip(
             return None
         last_bar = max(bar_dates)
         active_start = max(first_day, security_info.ipo_date)
-        active_days = {d for d in expected_days if active_start <= d <= last_bar}
+        active_days = {d for d in expected_days if active_start <= d < security_info.out_date}
         if not active_days or (active_days - bar_dates):
             return None
         return (
@@ -209,6 +213,20 @@ def classify_lifecycle_skip(
         )
 
     return None
+
+
+def ledger_sha256(result: BacktestResult) -> str:
+    """只对账户流水取摘要，使同一输入下不同策略的逐笔结果可比较。"""
+    ledger = {
+        "trades": result.trades,
+        "closed_trades": result.closed_trades,
+        "daily_equity": result.daily_equity,
+        "dividends": result.dividends,
+        "rejections": result.rejections,
+    }
+    rows = {key: [asdict(row) for row in records] for key, records in ledger.items()}
+    raw = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -236,6 +254,8 @@ class WorkerItemResult:
     final_equity: Optional[str] = None
     trading_days: Optional[int] = None
     closed_trade_count: Optional[int] = None
+    closed_trade_wins: Optional[int] = None
+    ledger_sha256: str = ""
     engine_version: str = ENGINE_VERSION
     strategy_name: str = ""
 
@@ -297,6 +317,7 @@ def run_batch_worker_item(
     write_detail_reports: bool = False,
     detail_output_dir: Optional[Path] = None,
     socket_timeout: float = 30.0,
+    selection_file: Optional[str] = None,
 ) -> WorkerItemResult:
     """在独立工作进程内执行单只标的的快照加载/拉取、范围校验与确定性回测。"""
     sym = normalize_symbol(symbol)
@@ -310,7 +331,12 @@ def run_batch_worker_item(
         )
 
     try:
-        strategy = resolve_strategy(strategy_arg, strategy_file=strategy_file)
+        strat_kwargs = {"selection_file": selection_file} if selection_file else None
+        strategy = resolve_strategy(
+            strategy_arg,
+            strategy_file=strategy_file,
+            strategy_kwargs=strat_kwargs,
+        )
     except Exception as exc:
         return WorkerItemResult(
             code=sym,
@@ -396,9 +422,11 @@ def run_batch_worker_item(
                         None,
                         f"离线模式缺少绑定快照 {bound_snapshot_id}（不能用其他快照静默替代）。",
                     )
-                cached = store.find_latest_snapshot(
-                    sym, start_date=start_date, end_date=end_date, require_valid=True
-                )
+                # 有完整窗口的降级快照时，保留其分红等缺失原因。正式记账仍须通过完整校验。
+                cached = store.find_latest_snapshot(sym, start_date=start_date, end_date=end_date)
+                if cached is None:
+                    # 区间内退市只有存续期行情。仅供下面的生命周期核验，不缩短回测区间。
+                    cached = store.find_latest_snapshot(sym, start_date=start_date, require_valid=True)
                 if cached is None:
                     raise DataIntegrityError(
                         sym,
@@ -513,6 +541,8 @@ def run_batch_worker_item(
             final_equity=str(m["final_equity"]),
             trading_days=m["trading_days"],
             closed_trade_count=m["closed_trade_count"],
+            closed_trade_wins=m["closed_trade_wins"],
+            ledger_sha256=ledger_sha256(bt_res),
             engine_version=bt_res.engine_version,
             strategy_name=bt_res.strategy_name,
         )
