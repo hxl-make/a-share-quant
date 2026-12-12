@@ -1,3 +1,6 @@
 *.bat text eol=crlf
 *.py text eol=lf
 *.md text eol=lf
+docs/reports/issue26_dual/*.csv text eol=lf
+docs/reports/issue26_dual/*.html text eol=lf
+docs/reports/issue26_dual/inputs/*.csv text eol=lf
