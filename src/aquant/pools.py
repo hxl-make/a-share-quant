@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import random
 import re
 import shutil
+import socket
 import tempfile
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 import uuid
 from zoneinfo import ZoneInfo
 
+import baostock as bs
 import requests
 
 from aquant.config import AquantError, classify_symbol_prefix, normalize_symbol
+from aquant.data.baostock_src import _consume_result_rows, _raise_if_result_error
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -637,6 +640,98 @@ def _fetch_sina_tech_universe(
     return ordered, raw_files
 
 
+def _default_hs300_fetcher(as_of_str: str, socket_timeout: float = 30.0) -> list[dict[str, str]]:
+    """使用 BaoStock 查询指定历史日期的沪深 300 成分股名单。"""
+    prev_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(socket_timeout)
+    try:
+        lg = bs.login()
+        _raise_if_result_error(lg, "login", "登录响应")
+        try:
+            rs = bs.query_hs300_stocks(date=as_of_str)
+            return _consume_result_rows(rs, "query_hs300_stocks")
+        finally:
+            try:
+                bs.logout()
+            except Exception:
+                pass
+    finally:
+        socket.setdefaulttimeout(prev_timeout)
+
+
+def _fetch_hs300_pool(
+    *,
+    as_of_str: str,
+    limit: int,
+    raw_dir: Optional[Path] = None,
+    raw_hashes: Optional[dict[str, str]] = None,
+    hs300_fetcher: Optional[Callable[[str], list[dict[str, str]]]] = None,
+) -> tuple[list[PoolItem], dict[str, Any], list[str], Optional[str]]:
+    if limit <= 0 or limit > 300:
+        raise PoolFetchError(
+            f"沪深 300 成分上限为 300 只，不支持 requested_limit={limit}。"
+        )
+    fetcher = hs300_fetcher or _default_hs300_fetcher
+    rows = fetcher(as_of_str)
+    raw_files: list[str] = []
+    rf = _save_raw_response(
+        raw_dir,
+        f"hs300_{as_of_str.replace('-', '')}.json",
+        {"as_of": as_of_str, "rows": rows},
+        raw_hashes=raw_hashes,
+    )
+    if rf:
+        raw_files.append(rf)
+
+    if not isinstance(rows, list) or len(rows) < limit:
+        raise PoolFetchError(
+            f"沪深 300 成分在 {as_of_str} 返回条数不足：请求 {limit} 只，实际返回 {len(rows) if isinstance(rows, list) else 0} 只。"
+        )
+
+    fetched_at = _now_iso_shanghai()
+    items: list[PoolItem] = []
+    seen_codes: set[str] = set()
+    update_dates: set[str] = set()
+    for idx, row in enumerate(rows[:limit], start=1):
+        if not isinstance(row, dict):
+            raise PoolFetchError(f"沪深 300 第 {idx} 条数据格式非法。")
+        raw_code = str(row.get("code") or "").strip()
+        if not raw_code:
+            raise PoolFetchError(f"沪深 300 第 {idx} 条缺少证券代码。")
+        canon = _normalize_pool_code(raw_code)
+        if canon in seen_codes:
+            raise PoolFetchError(f"沪深 300 在 {as_of_str} 存在重复代码 {canon}，拒绝生成冻结池。")
+        seen_codes.add(canon)
+        upd = str(row.get("updateDate") or "").strip()
+        if upd:
+            update_dates.add(upd)
+        name = str(row.get("code_name") or row.get("name") or "").strip() or "名称未知"
+        _, board_prefix = classify_symbol_prefix(canon)
+        items.append(
+            PoolItem(
+                code=canon,
+                raw_code=raw_code,
+                name=name,
+                rank=idx,
+                source="baostock_hs300",
+                fetched_at=fetched_at,
+                segment="hs300",
+                industry_tag=f"updateDate={upd}" if upd else "",
+                board_prefix=board_prefix,
+                source_rank=idx,
+                sample_order=None,
+            )
+        )
+
+    source_asof = sorted(update_dates)[-1] if update_dates else as_of_str
+    req_meta: dict[str, Any] = {
+        "as_of": as_of_str,
+        "update_dates": sorted(update_dates),
+        "raw_count": len(rows),
+    }
+    return items, req_meta, raw_files, source_asof
+
+
 def _publish_pool_and_raw(
     *,
     out: Path,
@@ -670,6 +765,75 @@ def _publish_pool_and_raw(
             shutil.rmtree(backup_raw_dir, ignore_errors=True)
 
 
+def build_frozen_pool_from_items(
+    *,
+    source: str,
+    rank_type: str,
+    request_params: dict[str, Any],
+    requested_limit: int,
+    items: Sequence[PoolItem],
+    output_path: str | Path,
+    source_asof: Optional[str] = None,
+    raw_files: Sequence[str] = (),
+    raw_hashes: Optional[dict[str, str]] = None,
+    started_at: Optional[str] = None,
+) -> FrozenPool:
+    """将已校验条目序列化并原子写入冻结股票池 JSON（供 pool-fetch 与选股器共用）。"""
+    all_codes = [it.code for it in items]
+    if len(set(all_codes)) != len(all_codes):
+        raise PoolFetchError("生成股票池存在重复证券代码，拒绝写入。")
+    if len(items) != requested_limit:
+        raise PoolFetchError(
+            f"生成股票池数量 ({len(items)}) 与请求 ({requested_limit}) 不一致，拒绝写入。"
+        )
+
+    finished_at = _now_iso_shanghai()
+    st = started_at or finished_at
+    sh_date = datetime.now(SHANGHAI_TZ).date().isoformat()
+    draft = FrozenPool(
+        schema_version=1,
+        pool_id="",
+        source=source,
+        rank_type=rank_type,
+        request_params=request_params,
+        requested_limit=requested_limit,
+        actual_count=len(items),
+        fetched_started_at=st,
+        fetched_finished_at=finished_at,
+        fetched_date_shanghai=sh_date,
+        source_asof=source_asof,
+        raw_response_files=tuple(raw_files),
+        raw_response_hashes=dict(raw_hashes or {}),
+        items=tuple(items),
+    )
+    pool_id = compute_pool_id(draft.to_dict(include_pool_id=False))
+    frozen = FrozenPool(
+        schema_version=draft.schema_version,
+        pool_id=pool_id,
+        source=draft.source,
+        rank_type=draft.rank_type,
+        request_params=draft.request_params,
+        requested_limit=draft.requested_limit,
+        actual_count=draft.actual_count,
+        fetched_started_at=draft.fetched_started_at,
+        fetched_finished_at=draft.fetched_finished_at,
+        fetched_date_shanghai=draft.fetched_date_shanghai,
+        source_asof=draft.source_asof,
+        raw_response_files=draft.raw_response_files,
+        raw_response_hashes=draft.raw_response_hashes,
+        items=draft.items,
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pool_bytes = json.dumps(
+        frozen.to_dict(include_pool_id=True), ensure_ascii=False, indent=2
+    ).encode("utf-8")
+    tmp_out = out.with_name(f".{out.name}.{pool_id[:8]}.tmp")
+    tmp_out.write_bytes(pool_bytes)
+    tmp_out.replace(out)
+    return frozen
+
+
 def fetch_and_freeze_pool(
     source: str,
     limit: int,
@@ -677,13 +841,15 @@ def fetch_and_freeze_pool(
     *,
     hot_source: str = "ths",
     seed: int = DEFAULT_POOL_SEED,
+    as_of: Optional[str | date] = None,
     session_factory: Callable[[], requests.Session] = _new_session,
+    hs300_fetcher: Optional[Callable[[str], list[dict[str, str]]]] = None,
 ) -> FrozenPool:
     """显式拉取并冻结股票池文件（只在此命令运行，batch/resume/replay 永不重拉榜）。"""
     src = source.strip().lower()
-    if src not in ("ths", "eastmoney", "hot100_tech900"):
+    if src not in ("ths", "eastmoney", "hot100_tech900", "hs300"):
         raise ValueError(
-            f"未知股票池来源 {source!r}，可选: ths / eastmoney / hot100_tech900"
+            f"未知股票池来源 {source!r}，可选: ths / eastmoney / hot100_tech900 / hs300"
         )
     if src == "hot100_tech900":
         if limit != 1000:
@@ -696,6 +862,13 @@ def fetch_and_freeze_pool(
     else:
         hs = src
 
+    as_of_str: Optional[str] = None
+    if src == "hs300":
+        if as_of is None:
+            raise PoolFetchError("拉取 hs300 历史成分股池必须指定 --as-of YYYY-MM-DD（如 2025-12-31）。")
+        as_of_str = as_of.isoformat() if isinstance(as_of, date) else str(as_of).strip()
+        datetime.strptime(as_of_str, "%Y-%m-%d")
+
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     raw_dir = out.parent / f"{out.stem}_raw"
@@ -704,6 +877,7 @@ def fetch_and_freeze_pool(
     started_at = _now_iso_shanghai()
     sh_date = datetime.now(SHANGHAI_TZ).date().isoformat()
     session = session_factory()
+    source_asof: Optional[str] = None
 
     try:
         try:
@@ -719,6 +893,17 @@ def fetch_and_freeze_pool(
                 )
                 rank_type = "eastmoney_popularity"
                 request_params = {"source": "eastmoney", "limit": limit, **req_meta}
+            elif src == "hs300":
+                assert as_of_str is not None
+                items, req_meta, raw_files, source_asof = _fetch_hs300_pool(
+                    as_of_str=as_of_str,
+                    limit=limit,
+                    raw_dir=staging_raw_dir,
+                    raw_hashes=raw_hashes,
+                    hs300_fetcher=hs300_fetcher,
+                )
+                rank_type = "hs300_constituents"
+                request_params = {"source": "hs300", "limit": limit, **req_meta}
             else:
                 if hs == "ths":
                     hot_items, hot_meta, hot_raw = _fetch_ths_hot(
@@ -804,7 +989,7 @@ def fetch_and_freeze_pool(
             fetched_started_at=started_at,
             fetched_finished_at=finished_at,
             fetched_date_shanghai=sh_date,
-            source_asof=None,
+            source_asof=source_asof,
             raw_response_files=tuple(raw_files),
             raw_response_hashes=dict(raw_hashes),
             items=tuple(items),

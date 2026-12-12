@@ -55,13 +55,21 @@ python -m aquant fetch --symbol 600000.SH --start 2023-11-01 --end 2024-03-29
 # 运行指定区间与策略的回测
 python -m aquant backtest --symbol 600000.SH --start 2023-11-01 --end 2024-03-29 --strategy ma_cross
 
-# v0.2：拉取并冻结股票池（同花顺日榜前100 / 东财人气前100 / 热门100+随机科技900共1000只）
+# v0.2：拉取并冻结股票池（同花顺日榜前100 / 东财人气前100 / 热门100+随机科技900 / 历史沪深300成分）
 python -m aquant pool-fetch --source ths --limit 100 --output pools/ths_100.json
 python -m aquant pool-fetch --source eastmoney --limit 100 --output pools/em_100.json
 python -m aquant pool-fetch --source hot100_tech900 --hot-source ths --seed 20261211 --output pools/hot100_tech900.json
+python -m aquant pool-fetch --source hs300 --as-of 2025-12-31 --output pools/hs300_20251231.json
+
+# v0.2：盘前 20 日波动率选股（annual_lowvol20_ma_cross_v1，截止于 --start 前最后一个交易日）
+python -m aquant --db data/aquant.duckdb select --pool pools/hs300_20251231.json --start 2026-01-01 --output-dir runs/hs300-2026-sel
 
 # v0.2：执行批量串行回测（独立子进程隔离、断点续跑、汇总 HTML/CSV）
 python -m aquant --db data/aquant.duckdb batch --pool pools/hot100_tech900.json --start 2025-01-01 --end 2025-12-31 --strategy ma_cross --run-dir runs/combo-2025
+python -m aquant --db data/aquant.duckdb batch --pool pools/hs300_20251231.json --start 2026-01-01 --end 2026-11-30 --strategy annual_lowvol20_ma_cross_v1 --selection-file runs/hs300-2026-sel/selection.json --run-dir runs/hs300-2026-lowvol20
+
+# v0.2：对比 ma_cross 基线与 annual_lowvol20_ma_cross_v1 批量结果并校验入选股逐笔一致性
+python -m aquant compare-lowvol20 --baseline-run runs/hs300-2026-base --lowvol-run runs/hs300-2026-lowvol20 --selection runs/hs300-2026-sel/selection.json --output-dir reports/hs300-2026-cmp
 
 # v0.2：中断或限流暂停后断点续跑（显式重试失败项可追加 --retry-failed）
 python -m aquant batch --resume runs/combo-2025
@@ -107,8 +115,9 @@ a-share-quant/
 │   ├── cli.py                   # CLI 入口（demo / fetch / backtest / pool-fetch / batch）
 │   ├── config.py                # 按成交日生效的费率表与沪深主板白名单校验
 │   ├── models.py                # Decimal 精确领域模型
-│   ├── pools.py                 # 同花顺/东财 Top100 与 热门100+随机科技900 股票池拉取与校验
+│   ├── pools.py                 # 同花顺/东财 Top100、热门100+随机科技900 与历史沪深300 股票池拉取与校验
 │   ├── runner.py                # 共用单股回测与生命周期/异常分类执行器
+│   ├── selection.py             # 盘前 20 日低波动选股器（annual_lowvol20_ma_cross_v1）与基线对比验收
 │   ├── batch.py                 # 串行子进程批量调度、排他锁、WAL恢复、断点续跑与离线复现
 │   ├── data/
 │   │   ├── schema.py            # DuckDB 表结构
@@ -124,7 +133,8 @@ a-share-quant/
 │   │   └── adjust.py            # 信号日对齐无前视连续价构造
 │   ├── strategies/
 │   │   ├── base.py              # 策略协议与注册表
-│   │   └── ma_cross.py          # v0.1 示例策略：MA5/MA20 交叉 + 8% 止损
+│   │   ├── ma_cross.py          # v0.1 示例策略：MA5/MA20 交叉 + 8% 止损
+│   │   └── annual_lowvol20_ma_cross.py # v0.2 盘前20日低波动选股 + ma_cross 策略
 │   └── report/
 │       ├── metrics.py           # 绩效指标（无成交/零波动返回 None -> 无可用值）
 │       ├── html.py              # 单股离线 HTML 报告与 CSV 导出

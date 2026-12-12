@@ -28,6 +28,7 @@ from aquant.data.store import DataStore
 from aquant.pools import FrozenPool, PoolItem, load_and_verify_pool, load_and_verify_pool_with_bytes
 from aquant.report.batch_html import BATCH_REPORT_VERSION, generate_batch_reports
 from aquant.runner import WorkerItemResult, resolve_strategy, run_batch_worker_item
+from aquant.selection import load_and_verify_selection
 
 
 class BatchConfigError(AquantError):
@@ -226,8 +227,13 @@ def compute_compatibility_fingerprint(
 def _resolve_strategy_and_hash(
     strategy_arg: Optional[str],
     strategy_file: Optional[str],
+    strategy_kwargs: Optional[dict[str, Any]] = None,
 ) -> tuple[str, dict[str, Any], str, Optional[str]]:
-    strategy = resolve_strategy(strategy_arg, strategy_file=strategy_file)
+    strategy = resolve_strategy(
+        strategy_arg,
+        strategy_file=strategy_file,
+        strategy_kwargs=strategy_kwargs,
+    )
     import inspect
 
     src_file = inspect.getsourcefile(type(strategy))
@@ -313,6 +319,7 @@ def _subprocess_worker_runner(
     result_file: Path,
     timeout_seconds: float,
     socket_timeout: float,
+    selection_file: Optional[str] = None,
 ) -> WorkerItemResult:
     cmd = [
         sys.executable,
@@ -340,6 +347,8 @@ def _subprocess_worker_runner(
         cmd.extend(["--strategy", strategy_arg])
     if strategy_file:
         cmd.extend(["--strategy-file", strategy_file])
+    if selection_file:
+        cmd.extend(["--selection-file", selection_file])
     if bound_snapshot_id:
         cmd.extend(["--snapshot-id", bound_snapshot_id])
     if reused_snapshot:
@@ -455,19 +464,30 @@ def run_batch(
     write_detail_reports: bool = False,
     worker_runner: WorkerRunnerFn = _subprocess_worker_runner,
     socket_timeout: float = 30.0,
+    selection_file: Optional[str | Path] = None,
 ) -> BatchRunSummary:
     """执行或断点续跑批量回测。"""
     rdir = Path(run_dir).resolve()
     manifest_path = rdir / "manifest.json"
     frozen_pool_path = rdir / "pool_frozen.json"
+    frozen_selection_path = rdir / "selection_frozen.json"
     log_path = rdir / "batch.log"
 
     if resume:
         if any(
             x is not None
-            for x in (pool_path, start_date, end_date, strategy_arg, strategy_file, initial_cash, slippage_ticks)
+            for x in (
+                pool_path,
+                start_date,
+                end_date,
+                strategy_arg,
+                strategy_file,
+                initial_cash,
+                slippage_ticks,
+                selection_file,
+            )
         ):
-            raise BatchConfigError("--resume 不允许同时传入与原批次冲突的新 --pool / --start / --end / --strategy / --cash / --slippage-ticks 参数。")
+            raise BatchConfigError("--resume 不允许同时传入与原批次冲突的新 --pool / --start / --end / --strategy / --selection-file / --cash / --slippage-ticks 参数。")
         if not rdir.exists() or not manifest_path.exists() or not frozen_pool_path.exists():
             raise BatchConfigError(f"--resume 目录缺少 manifest.json 或 pool_frozen.json: {rdir}")
     else:
@@ -485,8 +505,18 @@ def run_batch(
         strat_arg = strategy_arg
         strat_file = strategy_file
 
+        sel_raw_bytes: Optional[bytes] = None
+        sel_arg_for_resolve: Optional[str] = None
+        if selection_file is not None:
+            sel_src = Path(selection_file).resolve()
+            load_and_verify_selection(sel_src)
+            sel_raw_bytes = sel_src.read_bytes()
+            sel_arg_for_resolve = str(sel_src)
+
         strat_name, strat_params, strat_hash, resolved_strat_file = _resolve_strategy_and_hash(
-            strat_arg, strat_file
+            strat_arg,
+            strat_file,
+            strategy_kwargs={"selection_file": sel_arg_for_resolve} if sel_arg_for_resolve else None,
         )
         cur_fp, fp_detail = compute_compatibility_fingerprint(
             pool_id=pool.pool_id,
@@ -526,8 +556,18 @@ def run_batch(
                 slip_i = int(manifest["slippage_ticks"])
                 strat_arg = manifest.get("strategy_arg")
                 strat_file = manifest.get("strategy_file")
+                active_sel_file: Optional[str] = None
+                if manifest.get("has_frozen_selection"):
+                    if not frozen_selection_path.exists():
+                        raise BatchConfigError(f"--resume 目录缺少冻结选股名单 selection_frozen.json: {rdir}")
+                    load_and_verify_selection(frozen_selection_path)
+                    active_sel_file = str(frozen_selection_path)
 
-                strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(strat_arg, strat_file)
+                strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(
+                    strat_arg,
+                    strat_file,
+                    strategy_kwargs={"selection_file": active_sel_file} if active_sel_file else None,
+                )
                 cur_fp, _ = compute_compatibility_fingerprint(
                     pool_id=pool.pool_id,
                     start_date=start_d,
@@ -548,6 +588,10 @@ def run_batch(
                         f"运行目录已存在批次记录 {manifest_path}；如需续跑请使用 --resume {rdir}。"
                     )
                 _atomic_write_bytes(frozen_pool_path, pool_raw_bytes)
+                active_sel_file = None
+                if sel_raw_bytes is not None:
+                    _atomic_write_bytes(frozen_selection_path, sel_raw_bytes)
+                    active_sel_file = str(frozen_selection_path)
                 git_info = _git_trace_info(Path(__file__).resolve().parents[2])
                 manifest = {
                     "schema_version": 1,
@@ -561,6 +605,8 @@ def run_batch(
                     "strategy_arg": strat_arg,
                     "strategy_file": strat_file,
                     "resolved_strategy_file": resolved_strat_file,
+                    "has_frozen_selection": active_sel_file is not None,
+                    "selection_file": active_sel_file,
                     "strategy_name": strat_name,
                     "strategy_params": strat_params,
                     "engine_version": ENGINE_VERSION,
@@ -661,24 +707,27 @@ def run_batch(
 
                     t0 = time.monotonic()
                     tmp_res_file = rdir / "tmp_worker_result.json"
-                    wres = worker_runner(
-                        db_path=norm_db,
-                        symbol=code,
-                        start_date=start_d,
-                        end_date=end_d,
-                        strategy_arg=strat_arg,
-                        strategy_file=strat_file,
-                        initial_cash=cash_d,
-                        slippage_ticks=slip_i,
-                        bound_snapshot_id=bound_id or None,
-                        reused_snapshot=reused,
-                        offline=offline,
-                        write_detail_reports=write_detail_reports,
-                        detail_output_dir=(rdir / "details") if write_detail_reports else None,
-                        result_file=tmp_res_file,
-                        timeout_seconds=timeout_seconds,
-                        socket_timeout=socket_timeout,
-                    )
+                    worker_kwargs: dict[str, Any] = {
+                        "db_path": norm_db,
+                        "symbol": code,
+                        "start_date": start_d,
+                        "end_date": end_d,
+                        "strategy_arg": strat_arg,
+                        "strategy_file": strat_file,
+                        "initial_cash": cash_d,
+                        "slippage_ticks": slip_i,
+                        "bound_snapshot_id": bound_id or None,
+                        "reused_snapshot": reused,
+                        "offline": offline,
+                        "write_detail_reports": write_detail_reports,
+                        "detail_output_dir": (rdir / "details") if write_detail_reports else None,
+                        "result_file": tmp_res_file,
+                        "timeout_seconds": timeout_seconds,
+                        "socket_timeout": socket_timeout,
+                    }
+                    if active_sel_file is not None:
+                        worker_kwargs["selection_file"] = active_sel_file
+                    wres = worker_runner(**worker_kwargs)
                     dt = time.monotonic() - t0
                     if tmp_res_file.exists():
                         try:
@@ -974,8 +1023,19 @@ def replay_batch(
     slip_i = int(manifest["slippage_ticks"])
     strat_arg = manifest.get("strategy_arg")
     strat_file = manifest.get("strategy_file")
+    frozen_selection_path = rdir / "selection_frozen.json"
+    active_sel_file: Optional[str] = None
+    if manifest.get("has_frozen_selection"):
+        if not frozen_selection_path.exists():
+            raise BatchConfigError(f"--replay 目录缺少冻结选股名单 selection_frozen.json: {rdir}")
+        load_and_verify_selection(frozen_selection_path)
+        active_sel_file = str(frozen_selection_path)
 
-    strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(strat_arg, strat_file)
+    strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(
+        strat_arg,
+        strat_file,
+        strategy_kwargs={"selection_file": active_sel_file} if active_sel_file else None,
+    )
     cur_fp, _ = compute_compatibility_fingerprint(
         pool_id=pool.pool_id,
         start_date=start_d,
@@ -1019,24 +1079,27 @@ def replay_batch(
 
                 if worker_runner is not None:
                     tmp_res = stage_dir / ".tmp_replay_result.json"
-                    wres = worker_runner(
-                        db_path=norm_db,
-                        symbol=rec["code"],
-                        start_date=start_d,
-                        end_date=end_d,
-                        strategy_arg=strat_arg,
-                        strategy_file=strat_file,
-                        initial_cash=cash_d,
-                        slippage_ticks=slip_i,
-                        bound_snapshot_id=bound_sid,
-                        reused_snapshot=True,
-                        offline=True,
-                        write_detail_reports=False,
-                        detail_output_dir=None,
-                        result_file=tmp_res,
-                        timeout_seconds=120.0,
-                        socket_timeout=30.0,
-                    )
+                    rw_kwargs: dict[str, Any] = {
+                        "db_path": norm_db,
+                        "symbol": rec["code"],
+                        "start_date": start_d,
+                        "end_date": end_d,
+                        "strategy_arg": strat_arg,
+                        "strategy_file": strat_file,
+                        "initial_cash": cash_d,
+                        "slippage_ticks": slip_i,
+                        "bound_snapshot_id": bound_sid,
+                        "reused_snapshot": True,
+                        "offline": True,
+                        "write_detail_reports": False,
+                        "detail_output_dir": None,
+                        "result_file": tmp_res,
+                        "timeout_seconds": 120.0,
+                        "socket_timeout": 30.0,
+                    }
+                    if active_sel_file is not None:
+                        rw_kwargs["selection_file"] = active_sel_file
+                    wres = worker_runner(**rw_kwargs)
                     if tmp_res.exists():
                         try:
                             tmp_res.unlink()
@@ -1056,6 +1119,7 @@ def replay_batch(
                         reused_snapshot=True,
                         offline=True,
                         write_detail_reports=False,
+                        selection_file=active_sel_file,
                     )
 
                 if wres.status != "success":

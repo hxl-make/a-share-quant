@@ -47,21 +47,23 @@ def filter_bundle_window(
 def resolve_strategy(
     strategy_arg: Optional[str],
     strategy_file: Optional[str] = None,
+    strategy_kwargs: Optional[dict[str, Any]] = None,
 ) -> Strategy:
     """按注册名称或单文件路径解析策略实例（支持自动发现与 --strategy-file）。"""
     discover_strategies()
+    kwargs = dict(strategy_kwargs or {})
     if strategy_file:
-        return load_strategy_from_file(strategy_file, strategy_name=strategy_arg)
+        return load_strategy_from_file(strategy_file, strategy_name=strategy_arg, **kwargs)
 
     if strategy_arg:
         candidate_path = Path(strategy_arg)
         if strategy_arg.lower().endswith(".py") or (
             candidate_path.exists() and candidate_path.is_file()
         ):
-            return load_strategy_from_file(candidate_path)
-        return get_strategy(strategy_arg)
+            return load_strategy_from_file(candidate_path, **kwargs)
+        return get_strategy(strategy_arg, **kwargs)
 
-    return get_strategy("ma_cross")
+    return get_strategy("ma_cross", **kwargs)
 
 
 def run_single_backtest(
@@ -297,6 +299,7 @@ def run_batch_worker_item(
     write_detail_reports: bool = False,
     detail_output_dir: Optional[Path] = None,
     socket_timeout: float = 30.0,
+    selection_file: Optional[str] = None,
 ) -> WorkerItemResult:
     """在独立工作进程内执行单只标的的快照加载/拉取、范围校验与确定性回测。"""
     sym = normalize_symbol(symbol)
@@ -310,7 +313,12 @@ def run_batch_worker_item(
         )
 
     try:
-        strategy = resolve_strategy(strategy_arg, strategy_file=strategy_file)
+        strat_kwargs = {"selection_file": selection_file} if selection_file else None
+        strategy = resolve_strategy(
+            strategy_arg,
+            strategy_file=strategy_file,
+            strategy_kwargs=strat_kwargs,
+        )
     except Exception as exc:
         return WorkerItemResult(
             code=sym,
