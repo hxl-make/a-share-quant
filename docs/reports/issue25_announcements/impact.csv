@@ -1,0 +1,10 @@
+﻿year,strategy,zone,decisions,stocks,better,worse,same,equity_delta
+2025,news_earn,低位,3,3,3,0,0,18693.23
+2025,news_earn,高位,18,18,2,16,0,-63426.89
+2025,news_reduce,高位,115,98,41,57,0,-53741.03
+2025,news_repurchase,低位,13,13,10,3,0,16749.68
+2026,news_earn,低位,16,12,3,9,0,-36223.21
+2026,news_earn,高位,6,6,3,3,0,4806.08
+2026,news_earn,高低均有,7,3,2,1,0,-173.64
+2026,news_reduce,高位,4,4,1,3,0,-7345.91
+2026,news_repurchase,低位,38,35,18,17,0,-17946.57
