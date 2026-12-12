@@ -1128,6 +1128,7 @@ def generate_issue9_deliverables(
     low_2026_dir: str | Path,
     sel_2026_path: str | Path,
     output_dir: str | Path,
+    original_scan_2025: str | Path | None = None,
 ) -> dict[str, Any]:
     """基于 2025 复现与 2026 沪深 300 样本外运行目录，生成两期 HTML 和 CSV 报表。"""
     out_dir = Path(output_dir).resolve()
@@ -1153,4 +1154,5 @@ def generate_issue9_deliverables(
         output_dir=out_dir,
         in_sample_2025=res_2025["_bundle"],
         out_sample_2026=res_2026["_bundle"],
+        original_scan_2025=original_scan_2025,
     )

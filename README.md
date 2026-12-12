@@ -88,6 +88,8 @@ pytest -v
 
 下载 [两期报表目录](docs/reports/issue11_lowvol20/) 后打开 `index.html`。每期包含独立 HTML、选股清单、逐股双策略对照和分组汇总。CSV 的收益、回撤和覆盖率使用小数，金额单位为元。每股独立本金 10 万元，未入选可交易组按基线记账，全池含现金口径按未入选账户收益为零记账。
 
+在总览或 [2025 年分报告](docs/reports/issue11_lowvol20/2025_comparison_report.html) 里点“查原始 1,000 只及跳过、失败原因”，可按代码、名称、原因或状态检索，也可下载 [1,000 行原始扫描全表](docs/reports/issue11_lowvol20/2025_original_scan.csv)。原始扫描有 351 只成功、647 只跳过、2 只失败。跳过和失败的 649 只保留[原始记录](docs/reports/issue11_lowvol20/inputs/original_scan_2025_nonsuccess_649.csv)的排名与完整原因，复跑数据留空。只有成功的 351 只计入双策略比较，点击代码可跳到对应业绩。这些股票缺少原始池排名，故全表的 `pool_rank` 留空，`rerun_rank` 对应 351 行逐股对照表的复跑序号。
+
 复跑时固定使用目录中 `inputs/` 的股票池与名单。2025 年的 351 只来自 [Issue #8](https://github.com/hxl-make/a-share-quant/issues/8) 成功表，原池取自 2026-12-11 的榜单，有前视和幸存者偏差。2026 年使用 2025-12-31 查询的沪深 300 成分。下例用同一个 DuckDB 保存每股快照。首次运行会取数，已有完整快照时可在两次 `batch` 后追加 `--offline`。批次完成后，`--replay` 将按绑定的快照重新计算并核对逐笔及每日净值摘要。
 
 ```powershell
@@ -102,12 +104,12 @@ foreach ($year in 2025, 2026) {
     python -m aquant batch --replay "runs/$year-base" --offline
     python -m aquant batch --replay "runs/$year-low" --offline
 }
-python -m aquant deliver-lowvol20 --base-2025 runs/2025-base --lowvol-2025 runs/2025-low --sel-2025 "$proof/2025-selection.json" --base-2026 runs/2026-base --lowvol-2026 runs/2026-low --sel-2026 "$proof/2026-selection.json" --output-dir reports/issue11
+python -m aquant deliver-lowvol20 --base-2025 runs/2025-base --lowvol-2025 runs/2025-low --sel-2025 "$proof/2025-selection.json" --base-2026 runs/2026-base --lowvol-2026 runs/2026-low --sel-2026 "$proof/2026-selection.json" --original-scan-2025 "$proof/original_scan_2025_nonsuccess_649.csv" --output-dir reports/issue11
 ```
 
 如需重新选股，按上文 `select` 命令使用相同母池和起始日期，比较按代码升序、每行 LF（含末行换行）的 SHA-256。新的抓取时间和行情快照会产生新的名单 ID。两组对照必须使用同一母池、同一参数、相同的逐股快照，并将低波动批次实际使用的名单传给比较命令。
 
-原始 1,000 只批次另有 647 只跳过、2 只失败。Issue #8 仅提供分类计数和两个失败代码。持有该次 `summary.csv` 时，以下命令核对原批次和复跑结果后导出 649 条逐股原因。
+原始跳过和失败记录来自 [Issue #11 提供的文件](https://github.com/hxl-make/a-share-quant/blob/f7dd161cf40b833e05db8226e050c080208f1800/data/original_scan_2025_nonsuccess_649.csv)。`--original-scan-2025` 会核对该文件的 SHA-256、成功股代码与分段以及合并后的计数。其他样本不传此参数。若另有原始完整批次的 `summary.csv`，可独立核对成功股各项业绩并导出非成功记录。
 
 ```powershell
 python tools/verify_issue8_scan.py --summary runs/combo1000-2025/summary.csv --comparison docs/reports/issue11_lowvol20/2025_per_stock_comparison.csv --output reports/2025_original_exclusions.csv

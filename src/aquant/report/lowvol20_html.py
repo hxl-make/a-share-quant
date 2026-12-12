@@ -11,6 +11,7 @@ from jinja2 import Environment
 
 from aquant import ENGINE_VERSION
 from aquant.report.batch_html import _fmt_pct, _safe_csv_text
+from aquant.report.issue8_scan import SCAN_FIELDS, merge_original_scan
 
 LOWVOL20_REPORT_VERSION = "0.2.3"
 
@@ -98,6 +99,14 @@ REPORT_TEMPLATE = """<!doctype html>
   tbody tr:hover td {background:#edf4fb}
   .pos {color:var(--teal)} .neg {color:var(--red)}
   code {font-family:Consolas,monospace}
+  {% if periods[0].scan %}
+  #scan-filter[hidden] {display:none}
+  #scan-filter {align-items:center;gap:8px 18px}
+  #scan-filter :is(input,select) {border:1px solid #96afbf;border-radius:5px;padding:6px 10px;color:inherit;background:white;font:inherit}
+  #scan-filter output {font-weight:bold;color:var(--teal)}
+  .stocks tr:target {scroll-margin-top:50px}
+  .stocks tr:target td {background:#fff1c8}
+  {% endif %}
   @media print {
     main {padding:0}
     .scroll {max-height:none;overflow:visible;border:0}
@@ -157,6 +166,10 @@ REPORT_TEMPLATE = """<!doctype html>
   {% if periods|length > 1 %}<p><strong>{{ p.conclusion }}</strong> {{ p.comparison }}</p>{% endif %}
   {% if p.origin_note %}<p class="evidence">{{ p.origin_note }}</p>{% endif %}
   <nav>
+    {% if p.scan %}
+    <a href="#original-scan-2025"><b>查原始 1,000 只及跳过、失败原因</b></a>
+    <a href="2025_original_scan.csv">原始扫描全表 CSV</a>
+    {% endif %}
     {% if periods|length > 1 %}<a href="{{ p.prefix }}comparison_report.html">打开分报告</a>{% endif %}
     <a href="#stocks-{{ loop.index }}">查看逐股原因与业绩</a>
     <a href="{{ p.prefix }}selection_list.csv">选股名单 CSV</a>
@@ -220,7 +233,7 @@ REPORT_TEMPLATE = """<!doctype html>
       </tr></thead>
       <tbody>
       {% for r in p.stocks %}
-        <tr>
+        <tr{% if p.scan %} id="rerun-{{ r.code }}"{% endif %}>
           <td><b>{{ r.code }}</b><small>{{ r.name }}</small></td>
           <td class="text">{{ r.group_role }}<small>{{ r.selection_label }}</small></td>
           <td>{{ r.vol20_pct or "—" }}</td>
@@ -240,6 +253,60 @@ REPORT_TEMPLATE = """<!doctype html>
     </table>
   </div>
 </section>
+{% if p.scan %}
+<section class="card" id="original-scan-2025">
+  <h2>2025 年原始扫描 · 1,000 只逐股明细</h2>
+  <p><strong>1,000 只 = 351 成功 + 647 跳过 + 2 失败</strong>　pending=0　running=0</p>
+  <p>跳过的股票中，625 只超出主板范围，18 只触发 ST 规则，1 只在回测期内上市，3 只在期末后上市。
+    万科A、鸿合科技因分红送转明细缺失而失败。跳过和失败的股票未参与低波动复跑，收益留空。</p>
+  <p class="note">原池排名来自原始扫描文件。成功股仅有 Issue #8 的收益排序，另列为复跑序号。点击成功股代码可查看双策略明细。</p>
+  <nav><a href="#summary-{{ loop.index }}">返回分组对比</a><a href="2025_original_scan.csv">下载 1,000 行 CSV</a></nav>
+  <form id="scan-filter" class="counts" role="search" hidden>
+    <label>搜索 <input type="search" placeholder="代码、名称或原因" aria-controls="scan-table"></label>
+    <label>原始状态 <select aria-controls="scan-table">
+      <option value="">全部</option><option value="success">成功</option>
+      <option value="skipped">跳过</option><option value="failed">失败</option>
+    </select></label>
+    <output aria-live="polite">显示 1,000 只</output>
+  </form>
+  <div class="scroll" tabindex="0">
+    <table id="scan-table">
+      <thead><tr><th>代码与名称</th><th>分段</th><th>原池排名</th><th>复跑序号</th>
+        <th>原始状态</th><th class="text">原始原因码</th><th class="text">原始跳过或失败原因</th>
+        <th>基线净收益</th><th>低波动净收益</th></tr></thead>
+      <tbody>
+      {% for r in p.scan %}
+        <tr data-status="{{ r.status }}">
+          <td>{% if r.status == "success" %}<a href="#rerun-{{ r.code }}">{{ r.code }}</a>{% else %}{{ r.code }}{% endif %}<small>{{ r.name }}</small></td>
+          <td>{{ "热门" if r.segment == "hot" else "科技" }}</td><td>{{ r.pool_rank or "—" }}</td>
+          <td>{{ r.rerun_rank or "—" }}</td><td>{{ r.status|status }}</td>
+          <td class="text">{{ r.reason_code }}</td><td class="text reason">{{ r.reason_detail or "—" }}</td>
+          <td>{{ r.get("baseline_net_return")|format_value("pct") }}</td><td>{{ r.get("lowvol_net_return")|format_value("pct") }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <script>
+    const filters = document.getElementById('scan-filter');
+    const search = filters.querySelector('input');
+    const state = filters.querySelector('select');
+    const entries = Array.from(document.querySelectorAll('#scan-table tbody tr'));
+    filters.hidden = false;
+    filters.onsubmit = event => event.preventDefault();
+    filters.oninput = () => {
+      const query = search.value.trim().toLowerCase();
+      let matches = 0;
+      for (const row of entries) {
+        row.hidden = (state.value && row.dataset.status !== state.value) ||
+          !row.textContent.toLowerCase().includes(query);
+        if (!row.hidden) matches++;
+      }
+      filters.querySelector('output').textContent = '显示 ' + matches.toLocaleString() + ' 只';
+    };
+  </script>
+</section>
+{% endif %}
 {% endfor %}
 <footer>离线研究报告　·　回测引擎 {{ engine_version }}　·　报表版本 {{ report_version }}</footer>
 </main>
@@ -458,7 +525,7 @@ def _build_period_context(
         origin = (
             "Issue #8 原始 1,000 只扫描汇总为 351 只成功、647 只跳过（625 只非主板、18 只 ST、4 只上市时间不符）、"
             "2 只因数据问题失败（000002.SZ 万科A、002955.SZ 鸿合科技）。本次复核使用其中 351 只成功股。"
-            "原始汇总未提供 647 只跳过股的逐只清单及两只失败股的详细错误记录。"
+            "本次输出未附原始扫描明细。"
         )
     tone, conclusion, comparison = _verdict(report_data, label)
     return {
@@ -532,12 +599,19 @@ def _write_period(out_dir: Path, ctx: dict[str, Any], title: str, warning: str) 
     _write_csv(selection_path, SELECTION_FIELDS, ctx["selections"])
     _write_csv(stocks_path, COMPARISON_FIELDS, ctx["stocks"])
     _write_html(html_path, title, [ctx], warning)
-    return {
+    paths = {
         "comparison_html": str(html_path),
         "group_summary_csv": str(groups_path),
         "selection_list_csv": str(selection_path),
         "per_stock_comparison_csv": str(stocks_path),
     }
+    if ctx.get("scan"):
+        scan_path = out_dir / "2025_original_scan.csv"
+        fields = (*SCAN_FIELDS, "rerun_rank", "rerun_reason_detail",
+                  *(field for field in COMPARISON_FIELDS if field not in SCAN_FIELDS))
+        _write_csv(scan_path, fields, ctx["scan"])
+        paths["original_scan_csv"] = str(scan_path)
+    return paths
 
 
 def write_lowvol20_period_reports(
@@ -579,11 +653,22 @@ def write_combined_lowvol20_deliverable(
     output_dir: str | Path,
     in_sample_2025: dict[str, Any],
     out_sample_2026: dict[str, Any],
+    original_scan_2025: str | Path | None = None,
 ) -> dict[str, Any]:
     """复用单期报告的上下文，使样本内、样本外的表格、名单和结论与总览一致。"""
     out_dir = Path(output_dir).resolve()
     sample = _build_period_context(**in_sample_2025, label="样本内", prefix="2025_")
     validation = _build_period_context(**out_sample_2026, label="样本外", prefix="2026_hs300_")
+    if original_scan_2025 is not None:
+        if (sample["report"].get("pool_source") != "issue8_351"
+                or str(sample["report"]["backtest_start"]) != "2025-01-01"
+                or str(sample["report"]["backtest_end"]) != "2025-12-31"):
+            raise ValueError("原始扫描明细仅适用于 Issue #8 的 2025 全年成功子池。")
+        sample["scan"] = merge_original_scan(original_scan_2025, sample["stocks"])
+        sample["origin_note"] = (
+            "原始扫描 1,000 只 = 351 成功 + 647 跳过 + 2 失败。下方绩效仅统计成功复跑的 351 只。"
+            "原始扫描全表可按代码、名称、状态或原因检索。"
+        )
     warning = BIAS_NOTE
     if sample["report"].get("pool_source") == "issue8_351":
         warning += " 样本内仅复核 Issue #8 原始 1,000 只股票中成功的 351 只。样本外按独立冻结的股票池统计。"

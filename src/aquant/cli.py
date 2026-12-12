@@ -259,6 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlv.add_argument("--base-2026", required=True, help="2026 沪深300 ma_cross 基线运行目录")
     p_dlv.add_argument("--lowvol-2026", required=True, help="2026 沪深300 annual_lowvol20_ma_cross_v1 运行目录")
     p_dlv.add_argument("--sel-2026", required=True, help="2026 沪深300 冻结选股名单 selection.json")
+    p_dlv.add_argument("--original-scan-2025", help="附上 Issue #11 提供的 649 条原始跳过及失败记录 CSV")
     p_dlv.add_argument("--output-dir", required=True, help="交付报表输出目录")
 
     return parser
@@ -570,6 +571,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 base_2026_dir=args.base_2026,
                 low_2026_dir=args.lowvol_2026,
                 sel_2026_path=args.sel_2026,
+                original_scan_2025=args.original_scan_2025,
                 output_dir=args.output_dir,
             )
             print(f"已生成两期低波动策略验收报表: {res['index_html']}")
