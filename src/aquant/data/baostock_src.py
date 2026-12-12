@@ -205,6 +205,38 @@ def _consume_result_rows(rs: object, query_name: str) -> list[dict[str, str]]:
     return rows
 
 
+def fetch_from_baostock_in_session(
+    canonical_symbol: str,
+    start_date: date,
+    end_date: date,
+    *,
+    cal_dates: Optional[Sequence[date]] = None,
+) -> BaoStockFetchResult:
+    """在已登录的 BaoStock 会话内拉取单标的数据（供选股/预热复用长连接，避免重复 login/logout）。"""
+    sym = normalize_symbol(canonical_symbol)
+    bs_code = to_baostock_code(sym)
+    start_str = start_date.isoformat()
+    end_str = end_date.isoformat()
+
+    sec_info = _query_security_info(sym, bs_code)
+    eff_cal = (
+        sorted(d for d in set(cal_dates) if start_date <= d <= end_date)
+        if cal_dates is not None
+        else _query_trade_calendar(start_str, end_str, symbol=sym)
+    )
+    bars = _query_raw_bars(sym, bs_code, start_str, end_str)
+    corp_actions, action_warnings = _query_corp_actions(
+        sym, bs_code, start_date, end_date, bars=bars
+    )
+    return BaoStockFetchResult(
+        security_info=sec_info,
+        bars=tuple(bars),
+        trading_calendar=tuple(eff_cal),
+        corp_actions=tuple(corp_actions),
+        warnings=tuple(action_warnings),
+    )
+
+
 def _fetch_once(
     sym: str,
     bs_code: str,

@@ -31,6 +31,14 @@ from aquant.data.store import DataStore
 from aquant.models import BacktestResult
 from aquant.pools import DEFAULT_POOL_SEED, PoolFetchError, fetch_and_freeze_pool
 from aquant.runner import resolve_strategy, run_batch_worker_item, run_single_backtest
+from aquant.selection import (
+    DEFAULT_VOL_THRESHOLD,
+    DEFAULT_VOL_WINDOW,
+    SelectionError,
+    compare_lowvol20_runs,
+    generate_issue9_deliverables,
+    run_annual_lowvol20_selection,
+)
 from aquant.strategies import discover_strategies, get_strategy
 
 
@@ -119,6 +127,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="直接指定单个本地策略 .py 文件路径（新增单文件策略无需修改包内任何文件）",
     )
+    p_bt.add_argument(
+        "--selection-file",
+        default=None,
+        help="冻结选股名单 selection.json 路径（供 annual_lowvol20_ma_cross_v1 使用）",
+    )
     p_bt.add_argument("--cash", default=str(DEFAULT_INITIAL_CASH), help="初始资金（默认 100000.00）")
     p_bt.add_argument("--slippage-ticks", type=int, default=1, help="滑点档位（默认 1 档=0.01 元）")
     p_bt.add_argument("--snapshot-id", default=None, help="指定本地快照 ID")
@@ -129,19 +142,19 @@ def build_parser() -> argparse.ArgumentParser:
     # 4) pool-fetch
     p_pool = sub.add_parser(
         "pool-fetch",
-        help="显式拉取并冻结股票池 JSON（同花顺 Top100 / 东财人气 Top100 / 热门100+随机科技900）",
+        help="显式拉取并冻结股票池 JSON（同花顺 Top100 / 东财人气 Top100 / 热门100+随机科技900 / 沪深300历史成分）",
     )
     p_pool.add_argument(
         "--source",
         default="hot100_tech900",
-        choices=["ths", "eastmoney", "hot100_tech900"],
-        help="股票池来源：ths（同花顺日榜前100）、eastmoney（东财人气前100）、hot100_tech900（热门100+随机科技900，默认）",
+        choices=["ths", "eastmoney", "hot100_tech900", "hs300"],
+        help="股票池来源：ths / eastmoney / hot100_tech900（默认）/ hs300（指定历史日期沪深300成分）",
     )
     p_pool.add_argument(
         "--limit",
         type=int,
         default=None,
-        help="请求标的数（ths/eastmoney 默认 100，hot100_tech900 默认 1000）",
+        help="请求标的数（ths/eastmoney 默认 100，hs300 默认 300，hot100_tech900 默认 1000）",
     )
     p_pool.add_argument(
         "--hot-source",
@@ -154,6 +167,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_POOL_SEED,
         help=f"hot100_tech900 随机科技股固定种子（默认 {DEFAULT_POOL_SEED}）",
+    )
+    p_pool.add_argument(
+        "--as-of",
+        default=None,
+        help="历史成分股查询基准日 YYYY-MM-DD（--source hs300 时必填，如 2025-12-31）",
     )
     p_pool.add_argument("--output", required=True, help="冻结池输出 JSON 路径")
 
@@ -171,6 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"策略名称（已自动发现: {', '.join(available_strategies)}；默认 ma_cross）或 .py 路径",
     )
     p_batch.add_argument("--strategy-file", default=None, help="单文件策略 .py 路径")
+    p_batch.add_argument("--selection-file", default=None, help="冻结选股名单 selection.json 路径")
     p_batch.add_argument("--cash", default=None, help=f"每只独立初始资金（默认 {DEFAULT_INITIAL_CASH}）")
     p_batch.add_argument("--slippage-ticks", type=int, default=None, help="滑点档位（默认 1）")
     p_batch.add_argument("--run-dir", default=None, help="运行工作目录（保存 manifest/checkpoints/汇总）")
@@ -192,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--end", required=True)
     p_worker.add_argument("--strategy", default=None)
     p_worker.add_argument("--strategy-file", default=None)
+    p_worker.add_argument("--selection-file", default=None)
     p_worker.add_argument("--cash", default=str(DEFAULT_INITIAL_CASH))
     p_worker.add_argument("--slippage-ticks", type=int, default=1)
     p_worker.add_argument("--snapshot-id", default=None)
@@ -201,6 +221,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--detail-output-dir", default=None)
     p_worker.add_argument("--result-file", required=True)
     p_worker.add_argument("--socket-timeout", type=float, default=30.0)
+
+    # 7) select
+    p_sel = sub.add_parser(
+        "select",
+        help="在回测起点前按盘前 20 日日收益波动率 <= 3% 冻结选股名单（annual_lowvol20_ma_cross_v1）",
+    )
+    p_sel.add_argument("--pool", required=True, help="待筛选冻结股票池 JSON 路径")
+    p_sel.add_argument("--start", required=True, help="回测开始日期 YYYY-MM-DD（选股截止于其前最后一个交易日）")
+    p_sel.add_argument("--cutoff", default=None, help="可选显式选股截止日 YYYY-MM-DD（必须 < --start）")
+    p_sel.add_argument("--vol-window", type=int, default=DEFAULT_VOL_WINDOW, help="波动率窗口交易日数（默认 20）")
+    p_sel.add_argument("--vol-threshold", type=float, default=DEFAULT_VOL_THRESHOLD, help="日收益样本标准差上限（默认 0.03）")
+    p_sel.add_argument("--output-dir", required=True, help="选股结果输出目录（写入 selection.json/csv 与 pool_selected.json）")
+    p_sel.add_argument("--offline", action="store_true", help="离线模式：仅读取 DuckDB 已有快照")
+    p_sel.add_argument("--prefetch-end", default=None, help="可选将快照覆盖延伸至回测末日 YYYY-MM-DD（供后续离线批量复用）")
+    p_sel.add_argument("--request-interval", type=float, default=0.05, help="在线抓取请求间隔秒数（默认 0.05）")
+    p_sel.add_argument("--socket-timeout", type=float, default=30.0, help="单次网络 socket 超时秒数（默认 30）")
+
+    # 8) compare-lowvol20
+    p_cmp = sub.add_parser(
+        "compare-lowvol20",
+        help="对比 ma_cross 基线与 annual_lowvol20_ma_cross_v1 批量回测并校验入选股逐笔一致性",
+    )
+    p_cmp.add_argument("--baseline-run", required=True, help="ma_cross 基线运行目录")
+    p_cmp.add_argument("--lowvol-run", required=True, help="annual_lowvol20_ma_cross_v1 运行目录")
+    p_cmp.add_argument("--selection", required=True, help="冻结选股名单 selection.json 路径")
+    p_cmp.add_argument("--output-dir", required=True, help="对比报告输出目录（写入 HTML / CSV / Markdown / JSON）")
+
+    # 9) deliver-lowvol20
+    p_dlv = sub.add_parser(
+        "deliver-lowvol20",
+        help="汇总 2025 复现与 2026 沪深 300 样本外验收结果，生成完整可交付 HTML + CSV 报表套件",
+    )
+    p_dlv.add_argument("--base-2025", required=True, help="2025 ma_cross 基线运行目录")
+    p_dlv.add_argument("--lowvol-2025", required=True, help="2025 annual_lowvol20_ma_cross_v1 运行目录")
+    p_dlv.add_argument("--sel-2025", required=True, help="2025 冻结选股名单 selection.json")
+    p_dlv.add_argument("--base-2026", required=True, help="2026 沪深300 ma_cross 基线运行目录")
+    p_dlv.add_argument("--lowvol-2026", required=True, help="2026 沪深300 annual_lowvol20_ma_cross_v1 运行目录")
+    p_dlv.add_argument("--sel-2026", required=True, help="2026 沪深300 冻结选股名单 selection.json")
+    p_dlv.add_argument("--output-dir", required=True, help="交付报表输出目录")
 
     return parser
 
@@ -272,7 +331,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sym = normalize_symbol(args.symbol)
             start_d = _parse_iso_date(args.start)
             end_d = _parse_iso_date(args.end)
-            strategy = resolve_strategy(args.strategy, strategy_file=args.strategy_file)
+            strategy = resolve_strategy(
+                args.strategy,
+                strategy_file=args.strategy_file,
+                strategy_kwargs={"selection_file": args.selection_file} if args.selection_file else None,
+            )
             bundle = load_or_fetch_snapshot(
                 store=store,
                 symbol=sym,
@@ -299,7 +362,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "pool-fetch":
-            default_limit = 1000 if args.source == "hot100_tech900" else 100
+            if args.source == "hot100_tech900":
+                default_limit = 1000
+            elif args.source == "hs300":
+                default_limit = 300
+            else:
+                default_limit = 100
             limit = default_limit if args.limit is None else int(args.limit)
             pool = fetch_and_freeze_pool(
                 source=args.source,
@@ -307,6 +375,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 output_path=args.output,
                 hot_source=args.hot_source,
                 seed=args.seed,
+                as_of=args.as_of,
             )
             mb_cnt = sum(1 for it in pool.items if it.board_prefix == "MAINBOARD")
             print(
@@ -330,12 +399,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         args.end,
                         args.strategy,
                         args.strategy_file,
+                        args.selection_file,
                         args.cash,
                         args.slippage_ticks,
                         args.run_dir,
                     )
                 ):
-                    raise BatchConfigError("--replay 不允许同时传入冲突的 --pool / --start / --end / --strategy / --cash / --slippage-ticks 参数。")
+                    raise BatchConfigError("--replay 不允许同时传入冲突的 --pool / --start / --end / --strategy / --selection-file / --cash / --slippage-ticks 参数。")
                 if args.db is not None:
                     # 校验传入的 --db 是否与原批次一致
                     m_path = Path(args.replay).resolve() / "manifest.json"
@@ -364,12 +434,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         args.end,
                         args.strategy,
                         args.strategy_file,
+                        args.selection_file,
                         args.cash,
                         args.slippage_ticks,
                     )
                 ):
                     raise BatchConfigError(
-                        "--resume 不允许同时传入与原批次冲突的新 --pool / --start / --end / --strategy / --strategy-file / --cash / --slippage-ticks 参数。"
+                        "--resume 不允许同时传入与原批次冲突的新 --pool / --start / --end / --strategy / --strategy-file / --selection-file / --cash / --slippage-ticks 参数。"
                     )
                 summary = run_batch(
                     run_dir=args.resume,
@@ -382,6 +453,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     request_interval=args.request_interval,
                     write_detail_reports=args.save_detail_reports,
                     socket_timeout=args.socket_timeout,
+                    selection_file=args.selection_file,
                 )
             else:
                 if not args.pool or not args.start or not args.end:
@@ -405,6 +477,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     request_interval=args.request_interval,
                     write_detail_reports=args.save_detail_reports,
                     socket_timeout=args.socket_timeout,
+                    selection_file=args.selection_file,
                 )
 
             print(
@@ -433,6 +506,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 write_detail_reports=args.write_detail_reports,
                 detail_output_dir=Path(args.detail_output_dir) if args.detail_output_dir else None,
                 socket_timeout=args.socket_timeout,
+                selection_file=args.selection_file,
             )
             out_p = Path(args.result_file)
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -441,11 +515,65 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             os.replace(tmp_p, out_p)
             return 0
 
+        if args.command == "select":
+            res = run_annual_lowvol20_selection(
+                pool_path=args.pool,
+                backtest_start=_parse_iso_date(args.start),
+                output_dir=args.output_dir,
+                db_path=effective_db,
+                cutoff_date=_parse_iso_date(args.cutoff) if args.cutoff else None,
+                vol_window=args.vol_window,
+                vol_threshold=args.vol_threshold,
+                offline=args.offline,
+                request_interval=args.request_interval,
+                socket_timeout=args.socket_timeout,
+                prefetch_end=_parse_iso_date(args.prefetch_end) if args.prefetch_end else None,
+            )
+            print(
+                f"盘前选股完成 | cutoff={res['cutoff_date']} | 总数={res['pool_total']} | "
+                f"入选={res['selected_count']} | SHA-256={res['selected_codes_sha256']}\n"
+                f"原因分布: {json.dumps(res['reason_counts'], ensure_ascii=False)}\n"
+                f"冻结选股文件: {res['selection_json_path']}"
+            )
+            return 0
+
+        if args.command == "compare-lowvol20":
+            res = compare_lowvol20_runs(
+                baseline_run_dir=args.baseline_run,
+                lowvol_run_dir=args.lowvol_run,
+                selection_path=args.selection,
+                output_dir=args.output_dir,
+            )
+            print(
+                f"对比验收完成（入选股一致性断言通过）| 可比={res['comparable_count']} | "
+                f"覆盖率={res['coverage_ratio']:.4f}\n"
+                f"HTML 报告:     {res['comparison_html']}\n"
+                f"逐股对比 CSV:  {res['per_stock_comparison_csv']}\n"
+                f"选股名单 CSV:  {res['selection_list_csv']}\n"
+                f"分组汇总 CSV:  {res['group_summary_csv']}\n"
+                f"Markdown 报告: {res['comparison_md']}\n"
+                f"JSON 报告:     {res['comparison_json']}"
+            )
+            return 0
+
+        if args.command == "deliver-lowvol20":
+            res = generate_issue9_deliverables(
+                base_2025_dir=args.base_2025,
+                low_2025_dir=args.lowvol_2025,
+                sel_2025_path=args.sel_2025,
+                base_2026_dir=args.base_2026,
+                low_2026_dir=args.lowvol_2026,
+                sel_2026_path=args.sel_2026,
+                output_dir=args.output_dir,
+            )
+            print(f"已生成 Issue #9 可交付报表套件: {res['index_html']}")
+            return 0
+
         parser.error(f"未知命令: {args.command}")
         return 2
     except (BatchConfigError, BatchLockError) as exc:
         print(f"[参数/配置错误] {exc}", file=sys.stderr)
         return 2
-    except (PoolFetchError, BatchReplayError, AquantError, FileNotFoundError, KeyError, ValueError) as exc:
+    except (PoolFetchError, BatchReplayError, SelectionError, AquantError, FileNotFoundError, KeyError, ValueError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return 1
