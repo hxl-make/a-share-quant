@@ -48,7 +48,9 @@ from aquant.data.store import DataStore
 from aquant.data.schema import SNAPSHOT_VERIFICATION_VERSION
 from aquant.models import DailyBar, SecurityInfo
 from aquant.pools import FrozenPool, PoolItem, build_frozen_pool_from_items, load_and_verify_pool
+from aquant.report.ledger_curves import replay_portfolio_nav
 from aquant.report.lowvol20_html import write_combined_lowvol20_deliverable, write_lowvol20_period_reports
+from aquant.report.performance_charts import distribution_rows
 
 STRATEGY_SPEC_ID = "annual_lowvol20_ma_cross_v1"
 DEFAULT_VOL_WINDOW = 20
@@ -949,6 +951,7 @@ def compare_lowvol20_runs(
     selection_path: str | Path,
     output_dir: str | Path,
     write_reports: bool = True,
+    prepare_charts: bool = False,
 ) -> dict[str, Any]:
     """对比基线 ma_cross 与 annual_lowvol20_ma_cross_v1，执行逐股一致性断言并输出完整验收报告。"""
     base_dir = Path(baseline_run_dir).resolve()
@@ -984,17 +987,31 @@ def compare_lowvol20_runs(
     comparable_unselected = [c for c in comparable_codes if c not in selected_codes]
     comparable_high_vol = [c for c in comparable_unselected if sel_evals[c]["reason_code"] == "excluded_high_vol"]
     n = len(comparable_codes)
-    grp_baseline_all = _summarize_group([base_items[c] for c in comparable_codes], n)
-    grp_lowvol_selected = _summarize_group([low_items[c] for c in comparable_selected], n)
-    grp_unselected_tradable_baseline = _summarize_group([base_items[c] for c in comparable_unselected], n)
-    grp_high_vol_baseline = _summarize_group([base_items[c] for c in comparable_high_vol], n)
-    grp_lowvol_all_cash = _summarize_group([low_items[c] for c in comparable_codes], n)
+    # 表格和排序曲线共享账户集合。未入选组使用基线业绩，含现金口径使用整个低波动批次。
+    accounts = {
+        "baseline_all_comparable": [base_items[c] for c in comparable_codes],
+        "lowvol_selected": [low_items[c] for c in comparable_selected],
+        "unselected_tradable_baseline": [base_items[c] for c in comparable_unselected],
+        "high_vol_excluded_baseline": [base_items[c] for c in comparable_high_vol],
+        "lowvol_all_comparable_with_cash": [low_items[c] for c in comparable_codes],
+    }
+    groups = {key: _summarize_group(rows, n) for key, rows in accounts.items()}
+    curves = None
+    if write_reports or prepare_charts:
+        curves = {
+            "nav": replay_portfolio_nav(
+                base_manifest=base_manifest, low_manifest=low_manifest,
+                base_items=base_items, low_items=low_items,
+                comparable_codes=comparable_codes, selected_codes=selected_codes,
+            ),
+            "distribution": distribution_rows(accounts),
+        }
 
     base_status_counts = dict(Counter(r["status"] for r in base_items.values()))
     base_reason_counts = dict(Counter(r["reason_code"] for r in base_items.values()))
     paired_diffs = [low_items[c]["net_return"] - base_items[c]["net_return"] for c in comparable_codes]
-    sel_prof = grp_lowvol_selected["profitable_ratio"]
-    unsel_prof = grp_unselected_tradable_baseline["profitable_ratio"]
+    sel_prof = groups["lowvol_selected"]["profitable_ratio"]
+    unsel_prof = groups["unselected_tradable_baseline"]["profitable_ratio"]
     prof_diff = (sel_prof - unsel_prof) if (sel_prof is not None and unsel_prof is not None) else None
 
     report_data = {
@@ -1029,13 +1046,7 @@ def compare_lowvol20_runs(
             "worsened": sum(1 for d in paired_diffs if d < -1e-12),
             "unchanged": sum(1 for d in paired_diffs if abs(d) <= 1e-12),
         },
-        "groups": {
-            "baseline_all_comparable": grp_baseline_all,
-            "lowvol_selected": grp_lowvol_selected,
-            "unselected_tradable_baseline": grp_unselected_tradable_baseline,
-            "high_vol_excluded_baseline": grp_high_vol_baseline,
-            "lowvol_all_comparable_with_cash": grp_lowvol_all_cash,
-        },
+        "groups": groups,
     }
 
     def _pct(v: Optional[float]) -> str:
@@ -1091,31 +1102,21 @@ def compare_lowvol20_runs(
         ]
     )
 
+    bundle = dict(report_data=report_data, sel=sel, base_items=base_items, low_items=low_items, curves=curves)
     period_files: dict[str, str] = {}
     if write_reports:
         comp_json = out_dir / "comparison.json"
         comp_md = out_dir / "comparison.md"
         _atomic_write_text(comp_json, json.dumps(report_data, ensure_ascii=False, indent=2))
         _atomic_write_text(comp_md, "\n".join(md_lines) + "\n")
-        period_files = write_lowvol20_period_reports(
-            output_dir=out_dir,
-            report_data=report_data,
-            sel=sel,
-            base_items=base_items,
-            low_items=low_items,
-        )
+        period_files = write_lowvol20_period_reports(output_dir=out_dir, **bundle)
         period_files["comparison_json"] = str(comp_json)
         period_files["comparison_md"] = str(comp_md)
 
     return {
         **report_data,
         **period_files,
-        "_bundle": {
-            "report_data": report_data,
-            "sel": sel,
-            "base_items": base_items,
-            "low_items": low_items,
-        },
+        "_bundle": bundle,
     }
 
 
@@ -1138,6 +1139,7 @@ def generate_issue9_deliverables(
         selection_path=sel_2025_path,
         output_dir=out_dir,
         write_reports=False,
+        prepare_charts=True,
     )
     res_2026 = compare_lowvol20_runs(
         baseline_run_dir=base_2026_dir,
@@ -1145,6 +1147,7 @@ def generate_issue9_deliverables(
         selection_path=sel_2026_path,
         output_dir=out_dir,
         write_reports=False,
+        prepare_charts=True,
     )
     for period in (res_2025, res_2026):
         rule = period["_bundle"]["sel"]

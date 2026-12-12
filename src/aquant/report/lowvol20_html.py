@@ -12,8 +12,11 @@ from jinja2 import Environment
 from aquant import ENGINE_VERSION
 from aquant.report.batch_html import _fmt_pct, _safe_csv_text
 from aquant.report.issue8_scan import SCAN_FIELDS, merge_original_scan
+from aquant.report.performance_charts import (
+    CHART_SCRIPT, CHART_STYLE, CHART_TEMPLATE, DISTRIBUTION_FIELDS, NAV_FIELDS, build_charts,
+)
 
-LOWVOL20_REPORT_VERSION = "0.2.3"
+LOWVOL20_REPORT_VERSION = "0.2.4"
 
 GROUP_LABELS = (
     ("baseline_all_comparable", "基线 ma_cross"),
@@ -99,6 +102,7 @@ REPORT_TEMPLATE = """<!doctype html>
   tbody tr:hover td {background:#edf4fb}
   .pos {color:var(--teal)} .neg {color:var(--red)}
   code {font-family:Consolas,monospace}
+""" + CHART_STYLE + """
   {% if periods[0].scan %}
   #scan-filter[hidden] {display:none}
   #scan-filter {align-items:center;gap:8px 18px}
@@ -126,6 +130,9 @@ REPORT_TEMPLATE = """<!doctype html>
 <header>
   <small>{{ periods[-1].report.strategy_spec_id }} &nbsp; / &nbsp; 对照策略 ma_cross</small>
   <h1>{{ title }}</h1>
+  <nav>
+    {% for p in periods %}{% if p.charts %}<a href="#curves-{{ loop.index }}">{{ p.report.backtest_start[:4] }} 年{{ p.label }}曲线</a>{% endif %}{% endfor %}
+  </nav>
   <div class="banner verdict-{{ periods[-1].tone }}">
     <strong>{{ periods[-1].conclusion }}</strong>
     {{ periods[-1].comparison }}
@@ -176,6 +183,7 @@ REPORT_TEMPLATE = """<!doctype html>
     <a href="{{ p.prefix }}per_stock_comparison.csv">逐股对照 CSV</a>
     <a href="{{ p.prefix }}group_summary.csv">分组汇总 CSV</a>
   </nav>
+""" + CHART_TEMPLATE + """
   <div class="scroll" tabindex="0">
     <table class="summary">
       <thead><tr>
@@ -310,6 +318,7 @@ REPORT_TEMPLATE = """<!doctype html>
 {% endfor %}
 <footer>离线研究报告　·　回测引擎 {{ engine_version }}　·　报表版本 {{ report_version }}</footer>
 </main>
+""" + CHART_SCRIPT + """
 </body>
 </html>
 """
@@ -465,6 +474,7 @@ def _build_period_context(
     low_items: dict[str, dict[str, Any]],
     label: str,
     prefix: str,
+    curves: dict[str, list[dict]] | None = None,
 ) -> dict[str, Any]:
     selections = _selection_rows(sel, report_data["cutoff_date"])
     codes = {r["code"] for r in selections}
@@ -532,6 +542,7 @@ def _build_period_context(
         "report": report_data,
         "label": label,
         "heading": heading,
+        "pool": pool,
         "prefix": prefix,
         "origin_note": origin,
         "tone": tone,
@@ -539,6 +550,8 @@ def _build_period_context(
         "comparison": comparison,
         "identity": identity,
         "groups": group_rows,
+        "curves": curves,
+        "charts": build_charts(curves, groups),
         "selections": selections,
         "selection_summary": summary,
         "stocks": _stock_rows(selections, base_items, low_items, unresolved),
@@ -611,6 +624,14 @@ def _write_period(out_dir: Path, ctx: dict[str, Any], title: str, warning: str) 
                   *(field for field in COMPARISON_FIELDS if field not in SCAN_FIELDS))
         _write_csv(scan_path, fields, ctx["scan"])
         paths["original_scan_csv"] = str(scan_path)
+    if ctx["charts"]:
+        for key, filename, fields in (
+            ("nav", "portfolio_nav", NAV_FIELDS),
+            ("distribution", "return_distribution", DISTRIBUTION_FIELDS),
+        ):
+            path = out_dir / f"{prefix}{filename}.csv"
+            _write_csv(path, fields, ctx["curves"][key])
+            paths[f"{filename}_csv"] = str(path)
     return paths
 
 
@@ -627,14 +648,16 @@ def write_lowvol20_period_reports(
     verdict_is_fail: Optional[bool] = None,
     pool_origin_note: str = "",
     file_prefix: str = "",
+    curves: dict[str, list[dict]] | None = None,
 ) -> dict[str, str]:
-    """为单次对比输出可离线查看的 HTML 和三张 UTF-8 CSV 表。"""
+    """为单次对比输出离线 HTML、逐股和分组 CSV 及曲线数据。"""
     ctx = _build_period_context(
         report_data=report_data,
         sel=sel,
         base_items=base_items,
         low_items=low_items,
         label="本期",
+        curves=curves,
         prefix=f"{file_prefix}_" if file_prefix else "",
     )
     if pool_origin_note:

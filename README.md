@@ -88,6 +88,17 @@ pytest -v
 
 下载 [两期报表目录](docs/reports/issue11_lowvol20/) 后打开 `index.html`。每期包含独立 HTML、选股清单、逐股双策略对照和分组汇总。CSV 的收益、回撤和覆盖率使用小数，金额单位为元。每股独立本金 10 万元，未入选可交易组按基线记账，全池含现金口径按未入选账户收益为零记账。
 
+总览和分报告均内嵌 SVG，断网可看。移动指针、轻触图形或用左右方向键读取数值，点击图例可单独隐藏和恢复曲线。下表链接可直接预览，原始数据保留未舍入值。
+
+|期间|曲线预览|逐日组合净值|逐股净收益分布|
+|---|---|---|---|
+|2025 年成功子池|[两张图](docs/reports/issue11_lowvol20/preview_2025.png)|[243 个交易日](docs/reports/issue11_lowvol20/2025_portfolio_nav.csv)|[五组排序](docs/reports/issue11_lowvol20/2025_return_distribution.csv)|
+|2026 年沪深 300，截至 11 月 30 日|[两张图](docs/reports/issue11_lowvol20/preview_2026_hs300.png)|[219 个交易日](docs/reports/issue11_lowvol20/2026_hs300_portfolio_nav.csv)|[五组排序](docs/reports/issue11_lowvol20/2026_hs300_return_distribution.csv)|
+
+组合净值为当日组内账户总权益除以期初本金总额。期初等权，期间不再平衡。基线和低波动含现金组使用相同的可比池，第三条线展示未入选可交易组单独运行基线的结果。期末净值减 1 对应各组平均净收益。分布图另外展示入选组与超阈值子组。组内按净收益升序排列，同收益按代码排序。百分位为（名次减 1）除以（组内股数减 1），仅一只时取 50%。曲线在相邻样本间线性插值。
+
+重新运行 `compare-lowvol20` 或 `deliver-lowvol20` 时，保留批次清单中记录的 DuckDB 和绑定快照。生成器离线重放并核对账本摘要、交易日和期末净值。快照缺失或校验不符会停止生成。查看已生成的 HTML 无需数据库。
+
 在总览或 [2025 年分报告](docs/reports/issue11_lowvol20/2025_comparison_report.html) 里点“查原始 1,000 只及跳过、失败原因”，可按代码、名称、原因或状态检索，也可下载 [1,000 行原始扫描全表](docs/reports/issue11_lowvol20/2025_original_scan.csv)。原始扫描有 351 只成功、647 只跳过、2 只失败。跳过和失败的 649 只保留[原始记录](docs/reports/issue11_lowvol20/inputs/original_scan_2025_nonsuccess_649.csv)的排名与完整原因，复跑数据留空。只有成功的 351 只计入双策略比较，点击代码可跳到对应业绩。这些股票缺少原始池排名，故全表的 `pool_rank` 留空，`rerun_rank` 对应 351 行逐股对照表的复跑序号。
 
 复跑时固定使用目录中 `inputs/` 的股票池与名单。2025 年的 351 只来自 [Issue #8](https://github.com/hxl-make/a-share-quant/issues/8) 成功表，原池取自 2026-12-11 的榜单，有前视和幸存者偏差。2026 年使用 2025-12-31 查询的沪深 300 成分。下例用同一个 DuckDB 保存每股快照。首次运行会取数，已有完整快照时可在两次 `batch` 后追加 `--offline`。批次完成后，`--replay` 将按绑定的快照重新计算并核对逐笔及每日净值摘要。

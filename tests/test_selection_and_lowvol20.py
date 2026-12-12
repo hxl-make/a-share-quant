@@ -383,6 +383,19 @@ def test_strategy_discovery_identity_and_batch_replay(tmp_path: Path) -> None:
     assert Path(dlv_res["index_html"]).exists()
     assert Path(dlv_res["2025"]["per_stock_comparison_csv"]).exists()
     assert Path(dlv_res["2026_hs300"]["per_stock_comparison_csv"]).exists()
+    for result in (cmp_res, dlv_res["2025"], dlv_res["2026_hs300"]):
+        page = Path(result["comparison_html"]).read_text(encoding="utf-8")
+        assert page.count('<svg data-chart="nav"') == page.count('<svg data-chart="distribution"') == 1
+        with Path(result["portfolio_nav_csv"]).open(encoding="utf-8-sig", newline="") as stream:
+            nav = list(_csv.DictReader(stream))
+        assert [r["trade_date"] for r in nav] == list(map(str, bt_days))
+        for key in ("baseline_all_comparable", "lowvol_all_comparable_with_cash", "unselected_tradable_baseline"):
+            assert float(nav[-1][key]) - 1 == pytest.approx(cmp_res["groups"][key]["mean_net_return"])
+        with Path(result["return_distribution_csv"]).open(encoding="utf-8-sig", newline="") as stream:
+            points = list(_csv.DictReader(stream))
+        assert {r["code"] for r in points} == {"600000.SH", "600001.SH"}
+        assert all(r["percentile"] == "0.5" for r in points if cmp_res["groups"][r["group_key"]]["count"] == 1)
+    assert Path(dlv_res["index_html"]).read_text(encoding="utf-8").count("<svg data-chart=") == 4
 
     # 直接引擎层面断言入选股逐笔结果与 MaCrossStrategy 完全一致
     bundle_600000 = store.load_snapshot(
