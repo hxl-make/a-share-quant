@@ -1,0 +1,1302 @@
+{
+  "sh": [
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-01-01",
+        "endDate": "2025-01-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "4bcd2afafcf3b60dfe301ddf07a84b4db4f2bde15d4f336ea382f62ae5b26273",
+      "sample_utc": "2026-12-12T19:28:31.533775+00:00",
+      "hits": 13104,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-01-27 17:19:23",
+      "first_code": "600006",
+      "month": "202501"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-02-01",
+        "endDate": "2025-02-28",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "707813f2210a048594b22a1b6a2c3036022ae328d61cc9cad2aa443ef2161bfd",
+      "sample_utc": "2026-12-12T19:28:35.348383+00:00",
+      "hits": 8226,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-02-27 16:55:37",
+      "first_code": "600011",
+      "month": "202502"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-03-01",
+        "endDate": "2025-03-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "47da445c7dad2b5b25a5fa7d36c7045c780e727742b9efed376b242a270f12a6",
+      "sample_utc": "2026-12-12T19:28:39.157607+00:00",
+      "hits": 23887,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-03-30 15:31:15",
+      "first_code": "600012",
+      "month": "202503"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-04-01",
+        "endDate": "2025-04-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "100a208251172219d93298e36f41a643580f80ad1d0245753f2cb5ce45374e0d",
+      "sample_utc": "2026-12-12T19:28:43.191097+00:00",
+      "hits": 72099,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-04-29 19:10:36",
+      "first_code": "600000",
+      "month": "202504"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-05-01",
+        "endDate": "2025-05-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "354ccb8895e330115f3763bd194e57b9b0d072fbb9698ed070ebb28d4ed3266b",
+      "sample_utc": "2026-12-12T19:28:47.021803+00:00",
+      "hits": 18136,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-05-30 16:32:53",
+      "first_code": "600006",
+      "month": "202505"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-06-01",
+        "endDate": "2025-06-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "8a153ab0e81324af58709ea4affcce36654c0ec9c12a6c2cafe5dd46f086808a",
+      "sample_utc": "2026-12-12T19:28:50.789498+00:00",
+      "hits": 16533,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-06-29 17:08:03",
+      "first_code": "600127",
+      "month": "202506"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-07-01",
+        "endDate": "2025-07-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "d0e5445660bce40ea3450b2c6703fe9e5f6cda958cacb7993fcc002d5b012464",
+      "sample_utc": "2026-12-12T19:28:54.653761+00:00",
+      "hits": 16938,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-07-30 16:17:45",
+      "first_code": "600015",
+      "month": "202507"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-08-01",
+        "endDate": "2025-08-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "5664979c6fb6518a2966fbed66264d4507b4e051cc79df16331a58026d162c02",
+      "sample_utc": "2026-12-12T19:28:58.615285+00:00",
+      "hits": 38217,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-08-29 15:53:47",
+      "first_code": "600004",
+      "month": "202508"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-09-01",
+        "endDate": "2025-09-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "6f2b3cca603c202cf8f3dd06e45734e378c0504e2695070351bbf2ca7ab84cc7",
+      "sample_utc": "2026-12-12T19:29:02.438276+00:00",
+      "hits": 17874,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-09-29 19:26:30",
+      "first_code": "600008",
+      "month": "202509"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-10-01",
+        "endDate": "2025-10-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "b053aa88f84de92f512c6828a071480fe3fa677fa6dcba503c40b44f5ad09d55",
+      "sample_utc": "2026-12-12T19:29:06.284099+00:00",
+      "hits": 26830,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-10-30 18:20:49",
+      "first_code": "600000",
+      "month": "202510"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-11-01",
+        "endDate": "2025-11-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "84e4adfd9b217ed27237d5f9b27201cdbb41d5ecaca65f540da2f7d7facecc42",
+      "sample_utc": "2026-12-12T19:29:10.183492+00:00",
+      "hits": 16200,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-11-28 19:17:12",
+      "first_code": "600011",
+      "month": "202511"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2025-12-01",
+        "endDate": "2025-12-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "a0d8d5cb9f2784565d542331d65892c6cabc44840b5f14990c536e8618a5c826",
+      "sample_utc": "2026-12-12T19:29:14.031703+00:00",
+      "hits": 22060,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2025-12-30 18:41:00",
+      "first_code": "600004",
+      "month": "202512"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-01-01",
+        "endDate": "2026-01-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "b08018c10262f433c058b6de1a1714ca61d5204274309e3d6fc39638ec7472e4",
+      "sample_utc": "2026-12-12T19:29:17.810712+00:00",
+      "hits": 13331,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-01-30 17:54:51",
+      "first_code": "600016",
+      "month": "202601"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-02-01",
+        "endDate": "2026-02-28",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "22612dc9b342b2c7737c22bb27972669ea5dd4d97fb7a2b8beae4f25d2279f43",
+      "sample_utc": "2026-12-12T19:29:21.609296+00:00",
+      "hits": 7673,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-02-27 18:52:33",
+      "first_code": "600010",
+      "month": "202602"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-03-01",
+        "endDate": "2026-03-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "1395c8319b2174dcc712d3a87b4c70944cf1b76dbcdb7e3378f6b7a6c308462c",
+      "sample_utc": "2026-12-12T19:29:25.440746+00:00",
+      "hits": 24203,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-03-30 20:48:21",
+      "first_code": "600000",
+      "month": "202603"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-04-01",
+        "endDate": "2026-04-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "b8c601f2718c9c9b1264845369ac3b483718d4e03471a1e0a52e33037f62620f",
+      "sample_utc": "2026-12-12T19:29:29.466711+00:00",
+      "hits": 69436,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-04-29 18:52:51",
+      "first_code": "600000",
+      "month": "202604"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-05-01",
+        "endDate": "2026-05-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "44c008c44696eb3094fdc6ef5e0dfd76a510f21207d54060b3af4bce42e8f7b7",
+      "sample_utc": "2026-12-12T19:29:33.800900+00:00",
+      "hits": 15922,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-05-29 16:28:25",
+      "first_code": "600006",
+      "month": "202605"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-06-01",
+        "endDate": "2026-06-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "9704bb6194892e2426016d4d77599c8d0278a16a98ae0bc732b44415985691d4",
+      "sample_utc": "2026-12-12T19:29:37.611870+00:00",
+      "hits": 16013,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-06-29 18:02:53",
+      "first_code": "600000",
+      "month": "202606"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-07-01",
+        "endDate": "2026-07-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "055722b039a18721990d1b2af42ca8aab1089f84230cd18e7f7d4517b7980a11",
+      "sample_utc": "2026-12-12T19:29:41.392945+00:00",
+      "hits": 13878,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-07-30 16:27:27",
+      "first_code": "600008",
+      "month": "202607"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-08-01",
+        "endDate": "2026-08-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "bc0bc0bc7124bef3b59b5302923ab6f48b7cb7d8f9b646a6693b20cec3b49b80",
+      "sample_utc": "2026-12-12T19:29:45.208200+00:00",
+      "hits": 25734,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-08-30 15:31:46",
+      "first_code": "600007",
+      "month": "202608"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-09-01",
+        "endDate": "2026-09-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "c38a07bde5b73b2d60cceb718df8868085eb24c5a15f520a485ac648635acec2",
+      "sample_utc": "2026-12-12T19:29:49.076552+00:00",
+      "hits": 13333,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-09-29 17:40:40",
+      "first_code": "600000",
+      "month": "202609"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-10-01",
+        "endDate": "2026-10-31",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "bfc34472a441b85eb99547a75951f5fb9df9ff98264970ad22b92f3234b87dc9",
+      "sample_utc": "2026-12-12T19:29:52.905227+00:00",
+      "hits": 17806,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-10-30 18:44:58",
+      "first_code": "600000",
+      "month": "202610"
+    },
+    {
+      "url": "https://query.sse.com.cn/security/stock/queryCompanyBulletin.do",
+      "method": "GET",
+      "referer": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "params": {
+        "isPagination": "true",
+        "productId": "",
+        "securityType": "0101,0102,0105,120100,020100",
+        "reportType2": "",
+        "reportType": "ALL",
+        "beginDate": "2026-11-01",
+        "endDate": "2026-11-30",
+        "pageHelp.pageSize": "10",
+        "pageHelp.pageNo": "1",
+        "pageHelp.beginPage": "1",
+        "pageHelp.cacheSize": "1",
+        "pageHelp.endPage": "1"
+      },
+      "sha256": "1156aa926a770fa6a941dd96ccc740bc92671283278f30e25f7fd24f356728d9",
+      "sample_utc": "2026-12-12T19:29:56.738537+00:00",
+      "hits": 11551,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": 10,
+      "first_timestamp": "2026-11-29 15:30:35",
+      "first_code": "600000",
+      "month": "202611"
+    }
+  ],
+  "sz": [
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-01-01",
+          "2025-01-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "a9dfe1f8d2a978f19595ff8010cd9fbb541cec51b2ae9c65a4cd945fd1ffd90f",
+      "sample_utc": "2026-12-12T19:28:30.341630+00:00",
+      "hits": 16686,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-01-28 00:00:00",
+      "first_code": [
+        "002917"
+      ],
+      "month": "202501",
+      "midnight": 10,
+      "example": {
+        "annId": 1222449027,
+        "secCode": [
+          "300450"
+        ],
+        "publishTime": "2025-01-28 00:00:00",
+        "attachPath": "/disc/disk03/finalpage/2025-01-28/a37840bc-c25c-45ec-8e56-2b3d68e9fdaf.PDF"
+      }
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-02-01",
+          "2025-02-28"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "2121e06f6b5674289765c311a3c5752dedcd3944c8aad721aef3ae225f4ace00",
+      "sample_utc": "2026-12-12T19:28:33.489160+00:00",
+      "hits": 9931,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-02-28 21:44:11",
+      "first_code": [
+        "300471"
+      ],
+      "month": "202502",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-03-01",
+          "2025-03-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "ae04c9dbdbc2a78e679c5674362583fca2dd637c90d72e4d192eea35360ca5e2",
+      "sample_utc": "2026-12-12T19:28:36.707656+00:00",
+      "hits": 25972,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-03-31 21:52:12",
+      "first_code": [
+        "300980"
+      ],
+      "month": "202503",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-04-01",
+          "2025-04-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "095780e39124f5c4f4be4be2b172da255dff44a23b87b6753d76d12412d619d6",
+      "sample_utc": "2026-12-12T19:28:39.957945+00:00",
+      "hits": 100618,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-04-30 23:59:59",
+      "first_code": [
+        "300208"
+      ],
+      "month": "202504",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-05-01",
+          "2025-05-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "e8d79c7af9ad7e4a4e0e31e4e6a9ed7ee56ce71036c16bb64158189747336ee1",
+      "sample_utc": "2026-12-12T19:28:43.133216+00:00",
+      "hits": 21001,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-05-31 00:00:00",
+      "first_code": [
+        "300716"
+      ],
+      "month": "202505",
+      "midnight": 10
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-06-01",
+          "2025-06-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "673f92f571a3ddf8528969ed40be4417ab971ad12bd7c9bae71df98573a093f4",
+      "sample_utc": "2026-12-12T19:28:46.326957+00:00",
+      "hits": 19773,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-06-30 23:54:11",
+      "first_code": [
+        "300472"
+      ],
+      "month": "202506",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-07-01",
+          "2025-07-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "f31631373553a76f491f0defc5bc58f097fe4a758c86c9e504c066e4d3075720",
+      "sample_utc": "2026-12-12T19:28:49.520629+00:00",
+      "hits": 22015,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-07-31 22:56:12",
+      "first_code": [
+        "300472"
+      ],
+      "month": "202507",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-08-01",
+          "2025-08-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "aee5397c631fd6e16cf24b2f91c14bbced53044bca9ff0d255c2ae99ba7204b1",
+      "sample_utc": "2026-12-12T19:28:52.751539+00:00",
+      "hits": 57614,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-08-30 00:00:00",
+      "first_code": [
+        "002467"
+      ],
+      "month": "202508",
+      "midnight": 10
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-09-01",
+          "2025-09-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "6f8e10faaf669190505a65c23be3850dfb8c74c9438dd497646d901e57a91268",
+      "sample_utc": "2026-12-12T19:28:55.972871+00:00",
+      "hits": 24441,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-09-30 20:30:08",
+      "first_code": [
+        "300433"
+      ],
+      "month": "202509",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-10-01",
+          "2025-10-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "56043e339bcfdd9b1a9defc185092b8c87ae546e04ab8a7467cb4b9966078114",
+      "sample_utc": "2026-12-12T19:28:59.215204+00:00",
+      "hits": 37373,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-10-31 23:10:11",
+      "first_code": [
+        "300782"
+      ],
+      "month": "202510",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-11-01",
+          "2025-11-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "33adbfd3143f8b401f17b370e184fd22df6eb2ce91f622e3ef33959b24a9ae85",
+      "sample_utc": "2026-12-12T19:29:02.450225+00:00",
+      "hits": 23469,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-11-29 00:00:00",
+      "first_code": [
+        "002189"
+      ],
+      "month": "202511",
+      "midnight": 10
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2025-12-01",
+          "2025-12-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "99db8bfe318df0e577312f6c2f731557b473e6ef78ad2d4825a19458fc7b8cfb",
+      "sample_utc": "2026-12-12T19:29:06.135386+00:00",
+      "hits": 31067,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2025-12-31 22:58:42",
+      "first_code": [
+        "300456"
+      ],
+      "month": "202512",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-01-01",
+          "2026-01-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "84787ded28b3689615cd5759d034bfc5c9acb5bf609671f509a2682738f9b0d6",
+      "sample_utc": "2026-12-12T19:29:09.400700+00:00",
+      "hits": 17729,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-01-31 00:00:00",
+      "first_code": [
+        "002808"
+      ],
+      "month": "202601",
+      "midnight": 10
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-02-01",
+          "2026-02-28"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "78bfc76d9d0fedccd1ae2f1992c887a8f377f6f15ad96750bd335680aa94ac81",
+      "sample_utc": "2026-12-12T19:29:12.654117+00:00",
+      "hits": 9803,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-02-28 21:43:36",
+      "first_code": [
+        "000858"
+      ],
+      "month": "202602",
+      "midnight": 9
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-03-01",
+          "2026-03-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "b70d1ade41b804ee023e39d8cec1579f4766416b0f40a5b51757dee71815a3e9",
+      "sample_utc": "2026-12-12T19:29:15.880530+00:00",
+      "hits": 27725,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-03-31 20:50:10",
+      "first_code": [
+        "300750"
+      ],
+      "month": "202603",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-04-01",
+          "2026-04-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "d86991f9c1aec123af425f62809a8ebbb63ace6dfb5992a8b5139b0301d60939",
+      "sample_utc": "2026-12-12T19:29:19.087670+00:00",
+      "hits": 93822,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-04-30 23:31:40",
+      "first_code": [
+        "002808"
+      ],
+      "month": "202604",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-05-01",
+          "2026-05-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "456df456134054ea5dcee82df2f8f49b10af5a4e4db3f942f0dd9c32bd3c4a64",
+      "sample_utc": "2026-12-12T19:29:22.327986+00:00",
+      "hits": 19539,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-05-30 00:00:00",
+      "first_code": [
+        "300814"
+      ],
+      "month": "202605",
+      "midnight": 10
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-06-01",
+          "2026-06-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "cc0ee3a5eff2324342b75302ccb0d432a6b49db0dec9bbb0301dfa7c8a7e1ae0",
+      "sample_utc": "2026-12-12T19:29:25.636699+00:00",
+      "hits": 18995,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-06-30 21:02:51",
+      "first_code": [
+        "300861"
+      ],
+      "month": "202606",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-07-01",
+          "2026-07-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "86515d0e1e710a961e14d06a8b6e40f0407514db5ed7bb5082963c706089e4d5",
+      "sample_utc": "2026-12-12T19:29:28.880219+00:00",
+      "hits": 16649,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-07-31 21:01:51",
+      "first_code": [
+        "300700"
+      ],
+      "month": "202607",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-08-01",
+          "2026-08-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "f0193d7d011799faf4c7149595da67abc472eb2339c4f1b3f0edad18c58a30c3",
+      "sample_utc": "2026-12-12T19:29:32.139876+00:00",
+      "hits": 34454,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-08-31 21:27:00",
+      "first_code": [
+        "300647"
+      ],
+      "month": "202608",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-09-01",
+          "2026-09-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "40ab5649ee8e9d88d1820dc1c71f664e1e31f7faabcb90545a5c55672316484b",
+      "sample_utc": "2026-12-12T19:29:35.365104+00:00",
+      "hits": 16827,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-09-30 20:37:32",
+      "first_code": [
+        "300323"
+      ],
+      "month": "202609",
+      "midnight": 0
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-10-01",
+          "2026-10-31"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "10f39ff75fa0324d94d0b1d71c761e581e7ce1c3c41a74e5e4bf2cd11d0f9f8d",
+      "sample_utc": "2026-12-12T19:29:38.584164+00:00",
+      "hits": 20605,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-10-31 00:00:00",
+      "first_code": [
+        "300903"
+      ],
+      "month": "202610",
+      "midnight": 10
+    },
+    {
+      "url": "https://www.szse.cn/api/disc/announcement/annList",
+      "method": "POST",
+      "referer": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "params": {
+        "seDate": [
+          "2026-11-01",
+          "2026-11-30"
+        ],
+        "pageSize": 10,
+        "pageNum": 1,
+        "channelCode": [
+          "listedNotice_disc"
+        ]
+      },
+      "sha256": "36db24eac152c298382ca6fd148c779e0def643cdab7c5897f28dc0751555c56",
+      "sample_utc": "2026-12-12T19:29:41.747859+00:00",
+      "hits": 14789,
+      "first_page": 10,
+      "rows_with_time": 10,
+      "rows_with_time_diff_date": null,
+      "first_timestamp": "2026-11-30 20:40:09",
+      "first_code": [
+        "300748"
+      ],
+      "month": "202611",
+      "midnight": 0
+    }
+  ]
+}
