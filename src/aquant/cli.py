@@ -36,6 +36,7 @@ from aquant.selection import (
     DEFAULT_VOL_WINDOW,
     SelectionError,
     compare_lowvol20_runs,
+    generate_issue9_deliverables,
     run_annual_lowvol20_selection,
 )
 from aquant.strategies import discover_strategies, get_strategy
@@ -245,7 +246,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--baseline-run", required=True, help="ma_cross 基线运行目录")
     p_cmp.add_argument("--lowvol-run", required=True, help="annual_lowvol20_ma_cross_v1 运行目录")
     p_cmp.add_argument("--selection", required=True, help="冻结选股名单 selection.json 路径")
-    p_cmp.add_argument("--output-dir", required=True, help="对比报告输出目录（写入 comparison.json / comparison.md）")
+    p_cmp.add_argument("--output-dir", required=True, help="对比报告输出目录（写入 HTML / CSV / Markdown / JSON）")
+
+    # 9) deliver-lowvol20
+    p_dlv = sub.add_parser(
+        "deliver-lowvol20",
+        help="汇总 2025 复现与 2026 沪深 300 样本外验收结果，生成完整可交付 HTML + CSV 报表套件",
+    )
+    p_dlv.add_argument("--base-2025", required=True, help="2025 ma_cross 基线运行目录")
+    p_dlv.add_argument("--lowvol-2025", required=True, help="2025 annual_lowvol20_ma_cross_v1 运行目录")
+    p_dlv.add_argument("--sel-2025", required=True, help="2025 冻结选股名单 selection.json")
+    p_dlv.add_argument("--base-2026", required=True, help="2026 沪深300 ma_cross 基线运行目录")
+    p_dlv.add_argument("--lowvol-2026", required=True, help="2026 沪深300 annual_lowvol20_ma_cross_v1 运行目录")
+    p_dlv.add_argument("--sel-2026", required=True, help="2026 沪深300 冻结选股名单 selection.json")
+    p_dlv.add_argument("--output-dir", required=True, help="交付报表输出目录")
 
     return parser
 
@@ -533,9 +547,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(
                 f"对比验收完成（入选股一致性断言通过）| 可比={res['comparable_count']} | "
                 f"覆盖率={res['coverage_ratio']:.4f}\n"
+                f"HTML 报告:     {res['comparison_html']}\n"
+                f"逐股对比 CSV:  {res['per_stock_comparison_csv']}\n"
+                f"选股名单 CSV:  {res['selection_list_csv']}\n"
+                f"分组汇总 CSV:  {res['group_summary_csv']}\n"
                 f"Markdown 报告: {res['comparison_md']}\n"
                 f"JSON 报告:     {res['comparison_json']}"
             )
+            return 0
+
+        if args.command == "deliver-lowvol20":
+            res = generate_issue9_deliverables(
+                base_2025_dir=args.base_2025,
+                low_2025_dir=args.lowvol_2025,
+                sel_2025_path=args.sel_2025,
+                base_2026_dir=args.base_2026,
+                low_2026_dir=args.lowvol_2026,
+                sel_2026_path=args.sel_2026,
+                output_dir=args.output_dir,
+            )
+            print(f"已生成 Issue #9 可交付报表套件: {res['index_html']}")
             return 0
 
         parser.error(f"未知命令: {args.command}")

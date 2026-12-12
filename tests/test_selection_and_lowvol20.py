@@ -22,6 +22,7 @@ from aquant.selection import (
     compare_lowvol20_runs,
     compute_selected_codes_sha256,
     evaluate_symbol_lowvol20,
+    generate_issue9_deliverables,
     load_and_verify_selection,
     run_annual_lowvol20_selection,
 )
@@ -181,12 +182,14 @@ def test_evaluate_symbol_lowvol20_reasons_and_formula() -> None:
     )
     assert ev_hv.reason_code == "excluded_high_vol"
     assert ev_hv.vol20 is not None and ev_hv.vol20 > 0.0300
+    assert "超阈值排除" in ev_hv.reason_detail and "3.00%" in ev_hv.reason_detail
 
     ev_sel = evaluate_symbol_lowvol20(
         symbol="600000.SH", name="浦发银行", pool_rank=7, segment="hs300",
         window_dates=win, security_info=sec_ok("600000.SH"), bars=bars_ok,
     )
     assert ev_sel.status == "selected" and ev_sel.reason_code == "selected"
+    assert "入选" in ev_sel.reason_detail and "非ST" in ev_sel.reason_detail and "整窗可交易" in ev_sel.reason_detail
     # 手算验证样本标准差（分母 19）
     actual_rets = [float(b.close) / float(b.preclose) - 1.0 for b in bars_ok if b.preclose]
     mean_r = sum(actual_rets) / 20.0
@@ -319,7 +322,7 @@ def test_strategy_discovery_identity_and_batch_replay(tmp_path: Path) -> None:
     replay_sum = replay_batch(run_dir=low_dir)
     assert replay_sum.status == "replayed"
 
-    # 对比与逐笔一致性断言通过
+    # 对比与逐笔一致性断言通过，并校验 HTML + CSV 交付报表
     cmp_res = compare_lowvol20_runs(
         baseline_run_dir=base_dir,
         lowvol_run_dir=low_dir,
@@ -329,6 +332,45 @@ def test_strategy_discovery_identity_and_batch_replay(tmp_path: Path) -> None:
     assert cmp_res["selected_identity_verified"] is True
     assert cmp_res["groups"]["lowvol_selected"]["count"] == 1
     assert cmp_res["groups"]["lowvol_all_comparable_with_cash"]["count"] == 2
+
+    import csv as _csv
+
+    html_file = Path(cmp_res["comparison_html"])
+    sel_csv = Path(cmp_res["selection_list_csv"])
+    stock_csv = Path(cmp_res["per_stock_comparison_csv"])
+    grp_csv = Path(cmp_res["group_summary_csv"])
+    for p in (html_file, sel_csv, stock_csv, grp_csv):
+        assert p.exists() and p.stat().st_size > 0
+
+    html_txt = html_file.read_text(encoding="utf-8")
+    assert "60.67%" in html_txt and "45.66%" in html_txt
+    assert "前视偏差与幸存者偏差提示" in html_txt
+    assert "600000.SH" in html_txt and "600001.SH" in html_txt and "300750.SZ" in html_txt
+
+    with sel_csv.open("r", encoding="utf-8-sig", newline="") as f:
+        sel_rows = list(_csv.DictReader(f))
+    assert len(sel_rows) == 3
+    assert "reason_detail" in sel_rows[0]
+    assert all(r["reason_detail"].strip() for r in sel_rows)
+
+    with stock_csv.open("r", encoding="utf-8-sig", newline="") as f:
+        stock_rows = list(_csv.DictReader(f))
+    assert len(stock_rows) == 3
+    assert "reason_detail" in stock_rows[0]
+    assert all(r["reason_detail"].strip() for r in stock_rows)
+
+    dlv_res = generate_issue9_deliverables(
+        base_2025_dir=base_dir,
+        low_2025_dir=low_dir,
+        sel_2025_path=sel_file,
+        base_2026_dir=base_dir,
+        low_2026_dir=low_dir,
+        sel_2026_path=sel_file,
+        output_dir=tmp_path / "deliverables",
+    )
+    assert Path(dlv_res["index_html"]).exists()
+    assert Path(dlv_res["2025"]["per_stock_comparison_csv"]).exists()
+    assert Path(dlv_res["2026_hs300"]["per_stock_comparison_csv"]).exists()
 
     # 直接引擎层面断言入选股逐笔结果与 MaCrossStrategy 完全一致
     bundle_600000 = store.load_snapshot(

@@ -68,8 +68,11 @@ python -m aquant --db data/aquant.duckdb select --pool pools/hs300_20251231.json
 python -m aquant --db data/aquant.duckdb batch --pool pools/hot100_tech900.json --start 2025-01-01 --end 2025-12-31 --strategy ma_cross --run-dir runs/combo-2025
 python -m aquant --db data/aquant.duckdb batch --pool pools/hs300_20251231.json --start 2026-01-01 --end 2026-11-30 --strategy annual_lowvol20_ma_cross_v1 --selection-file runs/hs300-2026-sel/selection.json --run-dir runs/hs300-2026-lowvol20
 
-# v0.2：对比 ma_cross 基线与 annual_lowvol20_ma_cross_v1 批量结果并校验入选股逐笔一致性
+# v0.2：对比 ma_cross 基线与 annual_lowvol20_ma_cross_v1 批量结果并校验入选股逐笔一致性（输出 HTML / CSV / Markdown / JSON）
 python -m aquant compare-lowvol20 --baseline-run runs/hs300-2026-base --lowvol-run runs/hs300-2026-lowvol20 --selection runs/hs300-2026-sel/selection.json --output-dir reports/hs300-2026-cmp
+
+# v0.2：生成 2025 复现 + 2026 沪深 300 样本外可交付总览 HTML 与全套 CSV 套件
+python -m aquant deliver-lowvol20 --base-2025 runs/issue9-2025-base --lowvol-2025 runs/issue9-2025-lowvol20 --sel-2025 runs/issue9-2025-sel-v2/selection.json --base-2026 runs/hs300-2026-base --lowvol-2026 runs/hs300-2026-lowvol20 --sel-2026 runs/hs300-2026-sel-v2/selection.json --output-dir docs/reports/issue9_lowvol20
 
 # v0.2：中断或限流暂停后断点续跑（显式重试失败项可追加 --retry-failed）
 python -m aquant batch --resume runs/combo-2025
@@ -110,7 +113,8 @@ a-share-quant/
 ├── run_demo.bat                 # Windows 一键启动脚本
 ├── docs/
 │   ├── brief.md                 # 立项简报与硬性约束
-│   └── workflow.md              # 协作规范
+│   ├── workflow.md              # 协作规范
+│   └── reports/issue9_lowvol20/ # Issue #9 可交付汇总 HTML + CSV 报表套件
 ├── src/aquant/
 │   ├── cli.py                   # CLI 入口（demo / fetch / backtest / pool-fetch / batch）
 │   ├── config.py                # 按成交日生效的费率表与沪深主板白名单校验
@@ -138,13 +142,15 @@ a-share-quant/
 │   └── report/
 │       ├── metrics.py           # 绩效指标（无成交/零波动返回 None -> 无可用值）
 │       ├── html.py              # 单股离线 HTML 报告与 CSV 导出
-│       └── batch_html.py        # 批量汇总离线 HTML 与 UTF-8 CSV 报告
+│       ├── batch_html.py        # 批量汇总离线 HTML 与 UTF-8 CSV 报告
+│       └── lowvol20_html.py     # annual_lowvol20_ma_cross_v1 对比与样本外验收 HTML / CSV 报表
 └── tests/
     ├── test_tax_switch.py       # 验收 1：跨 2023-08-28 印花税切换逐分对账（29,968.60 元）
     ├── test_rules_and_div.py    # 验收 2：T+1、部分可卖、零股、停牌、封板滑点、浦发分红 321 元与范围护栏
     ├── test_no_lookahead.py     # 验收 3：逐日截断、未来扰动不变性、双拆股价格尺度一致性
     ├── test_store_and_report.py # 存储只读快照、离线复跑一致性、降级源与离线 HTML 验收
-    └── test_batch_and_pools.py  # v0.2 股票池、坏股隔离、3崩溃点恢复、超时WAL、排序与离线复现验收
+    ├── test_batch_and_pools.py  # v0.2 股票池、坏股隔离、3崩溃点恢复、超时WAL、排序与离线复现验收
+    └── test_selection_and_lowvol20.py # v0.2 盘前低波动选股、HS300 池、一致断言与 HTML/CSV 交付报表测试
 ```
 
 ---

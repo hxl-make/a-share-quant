@@ -45,6 +45,7 @@ from aquant.data.baostock_src import (
 from aquant.data.store import DataStore
 from aquant.models import DailyBar, SecurityInfo
 from aquant.pools import FrozenPool, PoolItem, build_frozen_pool_from_items, load_and_verify_pool
+from aquant.report.lowvol20_html import write_combined_lowvol20_deliverable, write_lowvol20_period_reports
 
 STRATEGY_SPEC_ID = "annual_lowvol20_ma_cross_v1"
 DEFAULT_VOL_WINDOW = 20
@@ -237,6 +238,11 @@ def evaluate_symbol_lowvol20(
     """按规格判定单只标的在预热窗口内的低波动入选资格，明确区分每类剔除原因。"""
     sym = normalize_symbol(symbol)
     ex, inferred_board = classify_symbol_prefix(sym)
+    window_start = window_dates[0]
+    cutoff = window_dates[-1]
+    win_len = len(window_dates)
+    win_prefix = f"筛选截止日 {cutoff.isoformat()}（窗口 {window_start.isoformat()}~{cutoff.isoformat()} 共 {win_len} 个交易日）："
+
     if ex not in ("SH", "SZ") or inferred_board != "MAINBOARD":
         return SymbolSelectionEval(
             code=sym,
@@ -245,7 +251,7 @@ def evaluate_symbol_lowvol20(
             segment=segment,
             status="excluded",
             reason_code="excluded_non_mainboard",
-            reason_detail=f"代码前缀非沪深主板（{ex}/{inferred_board}）",
+            reason_detail=f"{win_prefix}代码前缀非沪深主板（{ex}/{inferred_board}），不在适用范围",
             snapshot_id=snapshot_id,
         )
 
@@ -258,13 +264,11 @@ def evaluate_symbol_lowvol20(
                 segment=segment,
                 status="excluded",
                 reason_code="excluded_non_mainboard",
-                reason_detail=f"非沪深主板普通 A 股（type={security_info.security_type}, board={security_info.board}）",
+                reason_detail=f"{win_prefix}非沪深主板普通 A 股（type={security_info.security_type}, board={security_info.board}）",
                 snapshot_id=snapshot_id,
             )
 
     disp_name = (security_info.name if security_info and security_info.name else name) or ""
-    window_start = window_dates[0]
-    cutoff = window_dates[-1]
 
     if security_info is not None:
         if security_info.out_date is not None and security_info.out_date <= cutoff:
@@ -275,7 +279,7 @@ def evaluate_symbol_lowvol20(
                 segment=segment,
                 status="excluded",
                 reason_code="excluded_missing_history",
-                reason_detail=f"退市日期 {security_info.out_date.isoformat()} 不晚于选股截止日 {cutoff.isoformat()}",
+                reason_detail=f"{win_prefix}退市日期 {security_info.out_date.isoformat()} 不晚于选股截止日 {cutoff.isoformat()}，窗口不合格",
                 snapshot_id=snapshot_id,
             )
         if security_info.ipo_date is not None and security_info.ipo_date > window_start:
@@ -286,7 +290,7 @@ def evaluate_symbol_lowvol20(
                 segment=segment,
                 status="excluded",
                 reason_code="excluded_missing_history",
-                reason_detail=f"上市日期 {security_info.ipo_date.isoformat()} 晚于选股窗口首日 {window_start.isoformat()}",
+                reason_detail=f"{win_prefix}上市日期 {security_info.ipo_date.isoformat()} 晚于选股窗口首日 {window_start.isoformat()}，20日历史不足",
                 snapshot_id=snapshot_id,
             )
 
@@ -306,7 +310,7 @@ def evaluate_symbol_lowvol20(
             segment=segment,
             status="excluded",
             reason_code="excluded_missing_history",
-            reason_detail=f"选股窗口缺失 {len(missing_days)} 个交易日记录: {preview}",
+            reason_detail=f"{win_prefix}选股窗口缺失 {len(missing_days)} 个交易日记录（{preview}），历史不完整",
             snapshot_id=snapshot_id,
         )
 
@@ -321,7 +325,7 @@ def evaluate_symbol_lowvol20(
             segment=segment,
             status="excluded",
             reason_code="excluded_suspended",
-            reason_detail=f"选股窗口存在停牌交易日（{len(susp_days)} 天: {', '.join(susp_days[:4])}）",
+            reason_detail=f"{win_prefix}选股窗口存在停牌交易日（{len(susp_days)} 天: {', '.join(susp_days[:4])}），不满足整窗可交易要求",
             snapshot_id=snapshot_id,
         )
 
@@ -334,7 +338,7 @@ def evaluate_symbol_lowvol20(
             segment=segment,
             status="excluded",
             reason_code="excluded_st",
-            reason_detail=f"选股窗口存在 ST / 风险警示交易日（{len(st_days)} 天: {', '.join(st_days[:4])}）",
+            reason_detail=f"{win_prefix}选股窗口存在 ST / 风险警示交易日（{len(st_days)} 天: {', '.join(st_days[:4])}），资格不合格",
             snapshot_id=snapshot_id,
         )
 
@@ -348,7 +352,7 @@ def evaluate_symbol_lowvol20(
                 segment=segment,
                 status="excluded",
                 reason_code="excluded_invalid_price",
-                reason_detail=f"交易日 {b.trade_date.isoformat()} 缺少参考前收 preclose",
+                reason_detail=f"{win_prefix}交易日 {b.trade_date.isoformat()} 缺少参考前收 preclose，价格无效",
                 snapshot_id=snapshot_id,
             )
         cl = float(b.close)
@@ -361,7 +365,7 @@ def evaluate_symbol_lowvol20(
                 segment=segment,
                 status="excluded",
                 reason_code="excluded_invalid_price",
-                reason_detail=f"交易日 {b.trade_date.isoformat()} 收盘或参考前收非正有限值 (close={b.close}, preclose={b.preclose})",
+                reason_detail=f"{win_prefix}交易日 {b.trade_date.isoformat()} 收盘或参考前收非正有限值 (close={b.close}, preclose={b.preclose})，价格无效",
                 snapshot_id=snapshot_id,
             )
         rets.append(cl / pc - 1.0)
@@ -378,7 +382,11 @@ def evaluate_symbol_lowvol20(
             segment=segment,
             status="selected",
             reason_code="selected",
-            reason_detail=f"vol{len(window_dates)}={vol20:.6f} <= {vol_threshold:.4f}",
+            reason_detail=(
+                f"{win_prefix}近{win_len}日日收益波动率 {vol20 * 100:.4f}%（{vol20:.6f}）"
+                f" <= 阈值 {vol_threshold * 100:.2f}%（{vol_threshold:.4f}），入选；"
+                "资格核验通过（沪深主板普通A股、非ST、整窗可交易、历史与正有限价格完整）"
+            ),
             vol20=vol20,
             snapshot_id=snapshot_id,
         )
@@ -389,7 +397,11 @@ def evaluate_symbol_lowvol20(
         segment=segment,
         status="excluded",
         reason_code="excluded_high_vol",
-        reason_detail=f"vol{len(window_dates)}={vol20:.6f} > {vol_threshold:.4f}",
+        reason_detail=(
+            f"{win_prefix}近{win_len}日日收益波动率 {vol20 * 100:.4f}%（{vol20:.6f}）"
+            f" > 阈值 {vol_threshold * 100:.2f}%（{vol_threshold:.4f}），超阈值排除"
+            "（已核验沪深主板、非ST、整窗可交易、历史完整）"
+        ),
         vol20=vol20,
         snapshot_id=snapshot_id,
     )
@@ -500,7 +512,7 @@ def run_annual_lowvol20_selection(
                         segment=item.segment,
                         status="excluded",
                         reason_code="excluded_data_failed",
-                        reason_detail=f"离线模式缺少覆盖 {window_start.isoformat()}..{window_end.isoformat()} 的 VALID 快照",
+                        reason_detail=f"筛选截止日 {window_end.isoformat()}：离线模式缺少覆盖 {window_start.isoformat()}..{window_end.isoformat()} 的 VALID 快照",
                     )
                 )
                 continue
@@ -511,6 +523,10 @@ def run_annual_lowvol20_selection(
                     snap_end = fetch_end
                 else:
                     try:
+                        if not bs_logged_in:
+                            lg = bs.login()
+                            _raise_if_result_error(lg, "login", "登录响应")
+                            bs_logged_in = True
                         bs_res = fetch_from_baostock_in_session(
                             code, window_start, fetch_end, cal_dates=shared_cal
                         )
@@ -519,11 +535,14 @@ def run_annual_lowvol20_selection(
                             bs.logout()
                         except Exception:
                             pass
-                        lg2 = bs.login()
-                        _raise_if_result_error(lg2, "login", "重连登录")
-                        bs_res = fetch_from_baostock_in_session(
-                            code, window_start, fetch_end, cal_dates=shared_cal
+                        bs_res = fetch_from_baostock(
+                            code, window_start, fetch_end, socket_timeout=socket_timeout
                         )
+                        try:
+                            lg2 = bs.login()
+                            _raise_if_result_error(lg2, "login", "重连登录")
+                        except Exception:
+                            bs_logged_in = False
                     snap_end = fetch_end
 
                 # 若因预热区间延伸至回测期末而出现尾部退市缺口，回退仅拉选股窗口以冻结选股证据
@@ -844,6 +863,7 @@ def compare_lowvol20_runs(
     lowvol_run_dir: str | Path,
     selection_path: str | Path,
     output_dir: str | Path,
+    write_reports: bool = True,
 ) -> dict[str, Any]:
     """对比基线 ma_cross 与 annual_lowvol20_ma_cross_v1，执行逐股一致性断言并输出完整验收报告。"""
     base_dir = Path(baseline_run_dir).resolve()
@@ -1054,8 +1074,62 @@ def compare_lowvol20_runs(
         ]
     )
 
-    comp_json = out_dir / "comparison.json"
-    comp_md = out_dir / "comparison.md"
-    _atomic_write_text(comp_json, json.dumps(report_data, ensure_ascii=False, indent=2))
-    _atomic_write_text(comp_md, "\n".join(md_lines) + "\n")
-    return {**report_data, "comparison_json": str(comp_json), "comparison_md": str(comp_md)}
+    period_files: dict[str, str] = {}
+    if write_reports:
+        comp_json = out_dir / "comparison.json"
+        comp_md = out_dir / "comparison.md"
+        _atomic_write_text(comp_json, json.dumps(report_data, ensure_ascii=False, indent=2))
+        _atomic_write_text(comp_md, "\n".join(md_lines) + "\n")
+        period_files = write_lowvol20_period_reports(
+            output_dir=out_dir,
+            report_data=report_data,
+            sel=sel,
+            base_items=base_items,
+            low_items=low_items,
+        )
+        period_files["comparison_json"] = str(comp_json)
+        period_files["comparison_md"] = str(comp_md)
+
+    return {
+        **report_data,
+        **period_files,
+        "_bundle": {
+            "report_data": report_data,
+            "sel": sel,
+            "base_items": base_items,
+            "low_items": low_items,
+        },
+    }
+
+
+def generate_issue9_deliverables(
+    *,
+    base_2025_dir: str | Path,
+    low_2025_dir: str | Path,
+    sel_2025_path: str | Path,
+    base_2026_dir: str | Path,
+    low_2026_dir: str | Path,
+    sel_2026_path: str | Path,
+    output_dir: str | Path,
+) -> dict[str, Any]:
+    """基于 2025 复现与 2026 沪深 300 样本外运行目录，生成完整 Issue #9 可交付 HTML + CSV 套件。"""
+    out_dir = Path(output_dir).resolve()
+    res_2025 = compare_lowvol20_runs(
+        baseline_run_dir=base_2025_dir,
+        lowvol_run_dir=low_2025_dir,
+        selection_path=sel_2025_path,
+        output_dir=out_dir,
+        write_reports=False,
+    )
+    res_2026 = compare_lowvol20_runs(
+        baseline_run_dir=base_2026_dir,
+        lowvol_run_dir=low_2026_dir,
+        selection_path=sel_2026_path,
+        output_dir=out_dir,
+        write_reports=False,
+    )
+    return write_combined_lowvol20_deliverable(
+        output_dir=out_dir,
+        in_sample_2025=res_2025["_bundle"],
+        out_sample_2026=res_2026["_bundle"],
+    )
