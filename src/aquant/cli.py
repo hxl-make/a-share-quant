@@ -229,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sel.add_argument("--pool", required=True, help="待筛选冻结股票池 JSON 路径")
     p_sel.add_argument("--start", required=True, help="回测开始日期 YYYY-MM-DD（选股截止于其前最后一个交易日）")
-    p_sel.add_argument("--cutoff", default=None, help="可选显式选股截止日 YYYY-MM-DD（必须 < --start）")
+    p_sel.add_argument("--cutoff", default=None, help="可选，须为回测开始前最后一个交易日 YYYY-MM-DD")
     p_sel.add_argument("--vol-window", type=int, default=DEFAULT_VOL_WINDOW, help="波动率窗口交易日数（默认 20）")
     p_sel.add_argument("--vol-threshold", type=float, default=DEFAULT_VOL_THRESHOLD, help="日收益样本标准差上限（默认 0.03）")
     p_sel.add_argument("--output-dir", required=True, help="选股结果输出目录（写入 selection.json/csv 与 pool_selected.json）")
@@ -336,6 +336,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 strategy_file=args.strategy_file,
                 strategy_kwargs={"selection_file": args.selection_file} if args.selection_file else None,
             )
+            strategy.validate_backtest(sym, start_d)
             bundle = load_or_fetch_snapshot(
                 store=store,
                 symbol=sym,
@@ -535,6 +536,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"原因分布: {json.dumps(res['reason_counts'], ensure_ascii=False)}\n"
                 f"冻结选股文件: {res['selection_json_path']}"
             )
+            if res.get("prefetch_errors"):
+                print("回测预取异常（选股按历史窗口计算）", json.dumps(res["prefetch_errors"], ensure_ascii=False))
             return 0
 
         if args.command == "compare-lowvol20":
@@ -544,9 +547,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 selection_path=args.selection,
                 output_dir=args.output_dir,
             )
+            identity = "入选股逐笔一致" if res["selected_identity_verified"] else "无入选可比样本"
+            coverage = res["coverage_ratio"]
+            coverage_text = f"{coverage:.2%}" if coverage is not None else "无可比样本"
             print(
-                f"对比验收完成（入选股一致性断言通过）| 可比={res['comparable_count']} | "
-                f"覆盖率={res['coverage_ratio']:.4f}\n"
+                f"对比验收完成（{identity}）| 可比={res['comparable_count']} | "
+                f"覆盖率={coverage_text}\n"
                 f"HTML 报告:     {res['comparison_html']}\n"
                 f"逐股对比 CSV:  {res['per_stock_comparison_csv']}\n"
                 f"选股名单 CSV:  {res['selection_list_csv']}\n"
@@ -566,7 +572,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sel_2026_path=args.sel_2026,
                 output_dir=args.output_dir,
             )
-            print(f"已生成 Issue #9 可交付报表套件: {res['index_html']}")
+            print(f"已生成两期低波动策略验收报表: {res['index_html']}")
             return 0
 
         parser.error(f"未知命令: {args.command}")

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -21,6 +22,7 @@ from aquant.selection import (
     STRATEGY_SPEC_ID,
     compute_selected_codes_sha256,
     load_and_verify_selection,
+    validate_selection_context,
 )
 from aquant.strategies.base import register_strategy
 from aquant.strategies.ma_cross import MaCrossStrategy
@@ -53,9 +55,11 @@ class AnnualLowVol20MaCrossStrategy(MaCrossStrategy):
         self.vol_threshold = Decimal(str(vol_threshold))
         self.cutoff_date: Optional[str] = None
         self.selection_id: Optional[str] = None
+        self.selection: Optional[dict[str, Any]] = None
 
         if selection_file is not None:
             sel = load_and_verify_selection(selection_file)
+            self.selection = sel
             codes = sorted({normalize_symbol(str(c)) for c in (sel.get("selected_codes") or [])})
             self.selected_symbols = frozenset(codes)
             self.selected_codes_sha256 = str(sel.get("selected_codes_sha256") or "")
@@ -74,6 +78,10 @@ class AnnualLowVol20MaCrossStrategy(MaCrossStrategy):
                 "annual_lowvol20_ma_cross_v1 必须提供 --selection-file（由 `python -m aquant select` 生成的冻结选股名单）"
                 "或显式传入 selected_symbols，禁止在缺少盘前选股窗口时静默运行。"
             )
+
+    def validate_backtest(self, symbol: str, start_date: date) -> None:
+        if self.selection is not None:
+            validate_selection_context(self.selection, start_date=start_date, symbol=symbol)
 
     def params(self) -> dict[str, Any]:
         base_params = super().params()

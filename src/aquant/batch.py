@@ -28,7 +28,7 @@ from aquant.data.store import DataStore
 from aquant.pools import FrozenPool, PoolItem, load_and_verify_pool, load_and_verify_pool_with_bytes
 from aquant.report.batch_html import BATCH_REPORT_VERSION, generate_batch_reports
 from aquant.runner import WorkerItemResult, resolve_strategy, run_batch_worker_item
-from aquant.selection import load_and_verify_selection
+from aquant.selection import load_and_verify_selection, validate_selection_context
 
 
 class BatchConfigError(AquantError):
@@ -202,6 +202,8 @@ def compute_compatibility_fingerprint(
         "factors/adjust.py",
         "report/metrics.py",
         "report/batch_html.py",
+        "strategies/base.py",
+        "strategies/ma_cross.py",
     )
     module_hashes = {
         rel: _sha256_file(pkg_dir / rel) for rel in core_rel_paths if (pkg_dir / rel).exists()
@@ -277,6 +279,8 @@ def _default_item_record(item: PoolItem, pool_source: str) -> dict[str, Any]:
         "final_equity": None,
         "trading_days": None,
         "closed_trade_count": None,
+        "closed_trade_wins": None,
+        "ledger_sha256": "",
     }
 
 
@@ -509,8 +513,9 @@ def run_batch(
         sel_arg_for_resolve: Optional[str] = None
         if selection_file is not None:
             sel_src = Path(selection_file).resolve()
-            load_and_verify_selection(sel_src)
-            sel_raw_bytes = sel_src.read_bytes()
+            selection = load_and_verify_selection(sel_src)
+            validate_selection_context(selection, start_date=start_d, pool=pool)
+            sel_raw_bytes = json.dumps(selection, ensure_ascii=False, indent=2).encode("utf-8")
             sel_arg_for_resolve = str(sel_src)
 
         strat_name, strat_params, strat_hash, resolved_strat_file = _resolve_strategy_and_hash(
@@ -518,6 +523,8 @@ def run_batch(
             strat_file,
             strategy_kwargs={"selection_file": sel_arg_for_resolve} if sel_arg_for_resolve else None,
         )
+        if selection_file is not None and strat_params.get("selection_id") != selection["selection_id"]:
+            raise BatchConfigError("解析策略期间选股名单发生变化，请重新运行。")
         cur_fp, fp_detail = compute_compatibility_fingerprint(
             pool_id=pool.pool_id,
             start_date=start_d,
@@ -560,7 +567,8 @@ def run_batch(
                 if manifest.get("has_frozen_selection"):
                     if not frozen_selection_path.exists():
                         raise BatchConfigError(f"--resume 目录缺少冻结选股名单 selection_frozen.json: {rdir}")
-                    load_and_verify_selection(frozen_selection_path)
+                    selection = load_and_verify_selection(frozen_selection_path)
+                    validate_selection_context(selection, start_date=start_d, pool=pool)
                     active_sel_file = str(frozen_selection_path)
 
                 strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(
@@ -857,6 +865,8 @@ def run_batch(
                             "final_equity": wres.final_equity,
                             "trading_days": wres.trading_days,
                             "closed_trade_count": wres.closed_trade_count,
+                            "closed_trade_wins": wres.closed_trade_wins,
+                            "ledger_sha256": wres.ledger_sha256,
                         }
                     )
                     _atomic_write_json(item_file, rec)
@@ -998,6 +1008,8 @@ _REPLAY_COMPARE_FIELDS = (
     "final_equity",
     "trading_days",
     "closed_trade_count",
+    "closed_trade_wins",
+    "ledger_sha256",
 )
 
 
@@ -1028,7 +1040,8 @@ def replay_batch(
     if manifest.get("has_frozen_selection"):
         if not frozen_selection_path.exists():
             raise BatchConfigError(f"--replay 目录缺少冻结选股名单 selection_frozen.json: {rdir}")
-        load_and_verify_selection(frozen_selection_path)
+        selection = load_and_verify_selection(frozen_selection_path)
+        validate_selection_context(selection, start_date=start_d, pool=pool)
         active_sel_file = str(frozen_selection_path)
 
     strat_name, strat_params, strat_hash, _ = _resolve_strategy_and_hash(
@@ -1148,6 +1161,8 @@ def replay_batch(
                         "final_equity": wres.final_equity,
                         "trading_days": wres.trading_days,
                         "closed_trade_count": wres.closed_trade_count,
+                        "closed_trade_wins": wres.closed_trade_wins,
+                        "ledger_sha256": wres.ledger_sha256,
                     }
                 )
                 diffs = [

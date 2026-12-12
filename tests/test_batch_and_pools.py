@@ -258,6 +258,7 @@ def test_lifecycle_classification_trading_days_and_out_date_verification() -> No
     sec_delist = SecurityInfo("600000.SH", "退市A", "SH", "STOCK", "MAINBOARD", ipo_date=date(2000, 1, 1), out_date=cal[7])
     res_delist = classify_lifecycle_skip("600000.SH", start_d, end_d, sec_delist, bars[:7], cal)
     assert res_delist is not None and res_delist[0] == "skipped_delisted"
+    assert classify_lifecycle_skip("600000.SH", start_d, end_d, sec_delist, bars[:6], cal) is None
 
     # 5) out_date 早于实际行情日期（冲突）-> 返回 None（报 failed_data）
     assert classify_lifecycle_skip("600000.SH", start_d, end_d, sec_delist, bars, cal) is None

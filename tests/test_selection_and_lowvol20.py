@@ -287,6 +287,18 @@ def test_strategy_discovery_identity_and_batch_replay(tmp_path: Path) -> None:
     sel_file = Path(sel_res["selection_json_path"])
     load_and_verify_selection(sel_file)
 
+    with pytest.raises(SelectionError, match="回测起点"):
+        run_batch(
+            run_dir=tmp_path / "wrong_year",
+            db_path=db_path,
+            pool_path=pool_path,
+            start_date=pre_days[0],
+            end_date=bt_days[-1],
+            strategy_arg="annual_lowvol20_ma_cross_v1",
+            selection_file=sel_file,
+            offline=True,
+        )
+
     # 离线运行 ma_cross 基线与 annual_lowvol20_ma_cross_v1
     base_dir = tmp_path / "run_base"
     low_dir = tmp_path / "run_low"
@@ -389,6 +401,69 @@ def test_strategy_discovery_identity_and_batch_replay(tmp_path: Path) -> None:
     assert res_lv.trades == res_ma.trades
     assert res_lv.daily_equity == res_ma.daily_equity
     assert res_lv.metrics == res_ma.metrics
+
+    # 两批角色、终态、筛选文件、快照及流水摘要需同时对齐。
+    def compare(low_run: Path = low_dir, selection: Path = sel_file) -> dict:
+        return compare_lowvol20_runs(
+            baseline_run_dir=base_dir,
+            lowvol_run_dir=low_run,
+            selection_path=selection,
+            output_dir=tmp_path / "cmp_fail",
+            write_reports=False,
+        )
+
+    with pytest.raises(SelectionError, match="策略角色"):
+        compare(low_run=base_dir)
+
+    selected_item = low_dir / "items" / "0001_600000_SH.json"
+    cash_item = low_dir / "items" / "0002_600001_SH.json"
+    for target, changes, message in (
+        (low_dir / "manifest.json", {"slippage_ticks": 2}, "slippage_ticks"),
+        (low_dir / "manifest.json", {"status": "paused"}, "尚未完成"),
+        (cash_item, {"status": "pending"}, "尚未完成"),
+        (cash_item, {"total_fees": "1.00"}, "全现金"),
+        (selected_item, {"ledger_sha256": "0" * 64}, "ledger_sha256"),
+        (selected_item, {"snapshot_id": "other", "bound_snapshot_id": "other"}, "snapshot_id"),
+        (selected_item, {"closed_trade_wins": 1}, "胜率"),
+    ):
+        saved = target.read_bytes()
+        target.write_text(json.dumps({**json.loads(saved), **changes}), encoding="utf-8")
+        try:
+            with pytest.raises(SelectionError, match=message):
+                compare()
+        finally:
+            target.write_bytes(saved)
+
+    # 预热取数失败时，回测区间仍能成功。该股只能单列，不能充当高波股对照。
+    from aquant.selection import compute_selection_id
+
+    unresolved = load_and_verify_selection(sel_file)
+    del unresolved["selection_id"]
+    unresolved["items"][1].update(reason_code="excluded_data_failed", reason_detail="缺预热数据", vol20=None)
+    unresolved["reason_counts"].pop("excluded_high_vol")
+    unresolved["reason_counts"]["excluded_data_failed"] = 1
+    unresolved["selection_id"] = compute_selection_id(unresolved)
+    new_file = tmp_path / "unresolved_selection.json"
+    new_file.write_text(json.dumps(unresolved), encoding="utf-8")
+    with pytest.raises(SelectionError, match="selection_id"):
+        compare(selection=new_file)
+    unresolved_dir = tmp_path / "run_unresolved"
+    run_batch(
+        run_dir=unresolved_dir,
+        db_path=db_path,
+        pool_path=pool_path,
+        start_date=bt_days[0],
+        end_date=bt_days[-1],
+        strategy_arg="annual_lowvol20_ma_cross_v1",
+        selection_file=new_file,
+        offline=True,
+    )
+    isolated = compare(low_run=unresolved_dir, selection=new_file)
+    assert isolated["baseline_status_counts"]["success"] == 2
+    assert isolated["selection_unresolved_codes"] == ["600001.SH"]
+    assert isolated["comparable_count"] == 1
+    assert isolated["groups"]["unselected_tradable_baseline"]["count"] == 0
+    assert isolated["selected_vs_unselected_profitable_ratio_diff"] is None
 
     # 篡改入选结果应触发断言失败
     item_path = low_dir / "items" / "0001_600000_SH.json"

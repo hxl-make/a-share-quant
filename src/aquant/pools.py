@@ -703,8 +703,13 @@ def _fetch_hs300_pool(
             raise PoolFetchError(f"沪深 300 在 {as_of_str} 存在重复代码 {canon}，拒绝生成冻结池。")
         seen_codes.add(canon)
         upd = str(row.get("updateDate") or "").strip()
-        if upd:
-            update_dates.add(upd)
+        try:
+            effective = date.fromisoformat(upd)
+        except ValueError as exc:
+            raise PoolFetchError(f"沪深 300 {canon} 缺少有效的成分日期 updateDate={upd!r}。") from exc
+        if effective.isoformat() != upd or effective > date.fromisoformat(as_of_str):
+            raise PoolFetchError(f"沪深 300 {canon} 成分日期 {upd} 与查询时点 {as_of_str} 不符。")
+        update_dates.add(upd)
         name = str(row.get("code_name") or row.get("name") or "").strip() or "名称未知"
         _, board_prefix = classify_symbol_prefix(canon)
         items.append(
@@ -716,14 +721,14 @@ def _fetch_hs300_pool(
                 source="baostock_hs300",
                 fetched_at=fetched_at,
                 segment="hs300",
-                industry_tag=f"updateDate={upd}" if upd else "",
+                industry_tag=f"updateDate={upd}",
                 board_prefix=board_prefix,
                 source_rank=idx,
                 sample_order=None,
             )
         )
 
-    source_asof = sorted(update_dates)[-1] if update_dates else as_of_str
+    source_asof = max(update_dates)
     req_meta: dict[str, Any] = {
         "as_of": as_of_str,
         "update_dates": sorted(update_dates),

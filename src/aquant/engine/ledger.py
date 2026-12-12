@@ -72,6 +72,7 @@ class DailyLedgerEngine(BacktestEngine):
         trading_calendar: Optional[Sequence[date]] = None,
     ) -> BacktestResult:
         symbol = normalize_symbol(config.symbol)
+        strategy.validate_backtest(symbol, config.start_date)
         validate_v01_security_scope(symbol, security_info=security_info)
         exchange = symbol.split(".")[1]
 

@@ -310,13 +310,19 @@ def _query_trade_calendar(start_str: str, end_str: str, *, symbol: str = "MARKET
     rs = bs.query_trade_dates(start_date=start_str, end_date=end_str)
     rows = _consume_result_rows(rs, "query_trade_dates")
 
-    dates: list[date] = []
+    start = date.fromisoformat(start_str)
+    end = date.fromisoformat(end_str)
+    calendar: dict[date, bool] = {}
     for row in rows:
-        if row.get("is_trading_day") == "1":
-            d = _parse_date(row.get("calendar_date", ""), symbol=symbol, field_name="calendar_date")
-            if d is not None:
-                dates.append(d)
-    return sorted(set(dates))
+        d = _parse_date(row.get("calendar_date", ""), symbol=symbol, field_name="calendar_date")
+        flag = row.get("is_trading_day")
+        if d is None or not start <= d <= end or d in calendar or flag not in ("0", "1"):
+            raise DataIntegrityError(symbol, d, f"交易所日历存在非法或重复的日期/开市状态: {row}")
+        calendar[d] = flag == "1"
+    # BaoStock 返回每个自然日。丢失一行不能解释为该日休市。
+    if len(calendar) != (end - start).days + 1:
+        raise DataIntegrityError(symbol, None, f"交易所日历未完整覆盖 {start}..{end}，请重新获取。")
+    return sorted(d for d, is_open in calendar.items() if is_open)
 
 
 def _query_raw_bars(sym: str, bs_code: str, start_str: str, end_str: str) -> list[DailyBar]:
