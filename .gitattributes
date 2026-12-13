@@ -25,3 +25,6 @@ docs/reports/issue33_reclaim/*.html text eol=lf
 docs/reports/issue35_payoff/*.csv text eol=lf
 docs/reports/issue35_payoff/inputs/*.csv text eol=lf
 docs/reports/issue35_payoff/*.html text eol=lf
+docs/reports/issue37_refine/*.csv text eol=lf
+docs/reports/issue37_refine/inputs/*.csv text eol=lf
+docs/reports/issue37_refine/*.html text eol=lf

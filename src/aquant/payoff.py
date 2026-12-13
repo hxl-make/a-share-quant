@@ -1,4 +1,4 @@
-"""#35 预登记 7668082611。入场直接复用两个原组合，只在持仓中替换退出规则。"""
+"""#35 预登记 7668082611，#37 预登记 7668911592。两轮共用原始入场和退出判断。"""
 
 from decimal import Decimal
 
@@ -7,6 +7,9 @@ from aquant.models import OrderIntent, Side
 
 ENTRY = {"pay_anchor": "ma_anchor_break", "pay_reclaim": "strong_reclaim", "pay_floor": "strong_reclaim"}
 PAYOFF = tuple(ENTRY)
+REFINE = ("c_add", "c_weight", "c_trail")
+ENTRY.update(dict.fromkeys(REFINE, "strong_reclaim"))
+WEIGHTS = tuple(Decimal(x) / 100 for x in (24, 22, 20, 18, 16))
 REASONS = {
     "stop": "止损，收盘不高于实际买价的 97%",
     "stalled": "从第 3 日起未保住盈利",
@@ -18,15 +21,19 @@ REASONS = {
 
 def exit_rule(name, prices, entry, days):
     """prices 和 entry 均由账本在当日对齐。停牌也算持有日，P 不含入场前的收盘。"""
-    if name not in PAYOFF or not 1 <= days <= len(prices) or entry is None or entry <= 0:
+    if name not in ENTRY or not 1 <= days <= len(prices) or entry is None or entry <= 0:
         raise ValueError("候选、持有期或可比入场价无效。")
     c = prices[-1]
-    if name == "pay_floor":
+    if name in ("pay_floor", *REFINE):
         if len(prices) < 6:
             raise ValueError("缺少此前五日收盘。")
         if c <= entry:
             return "scratch"
-        return "floor" if c < min(prices[-6:-1]) else ""
+        if c < min(prices[-6:-1]):
+            return "floor"
+        if name == "c_trail" and c <= Decimal("0.92") * max(prices[-days:]):
+            return "trail"
+        return ""
     if c <= Decimal("0.97") * entry:
         return "stop"
     if days >= 3 and c <= entry:

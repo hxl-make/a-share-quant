@@ -1,4 +1,4 @@
-"""#31 的日线输入、原策略比较和成本核算。供 #35 复用，原对照的计算口径不变。"""
+"""#31 的日线输入、原策略比较和成本核算。#37 追加成交计入首仓成本。"""
 
 import csv
 import hashlib
@@ -19,7 +19,7 @@ from aquant.strength import BASE_PRICE, STRENGTH_FIELDS, STRONG
 from aquant.config import round_money
 from aquant.payoff import ENTRY
 
-ROOT = Path("docs/reports/issue35_payoff")
+ROOT = Path("docs/reports/issue37_refine")
 CASH = Decimal("1000000.00")
 END = {2025: date(2025, 12, 31), 2026: date(2026, 11, 30)}
 COUNTS = {2025: {"success": 351}, 2026: {"success": 242, "skipped": 55, "failed": 3}}
@@ -225,9 +225,18 @@ def match_positions(daily, holdings, trades, names):
         for order in execution[day]:
             symbol = order["symbol"]
             if order["side"] == "BUY":
+                if order.get("trigger") == "add":
+                    if symbol not in positions or "add_date" in positions[symbol]:
+                        raise ValueError("只允许对现有首仓追加一次。")
+                    positions[symbol].update(add_date=day, add_price=order["fill_price"],
+                                             add_quantity=order["quantity"])
+                    basis[symbol]["cost"] += order["amount"] + order["total_fee"]
+                    for field in ("total_fee", "slippage"):
+                        basis[symbol][field] += order[field]
+                    continue
                 if symbol in positions:
-                    raise ValueError("本实验不允许加仓。")
-                positions[symbol] = order
+                    raise ValueError("重复开首仓。")
+                positions[symbol] = dict(order)
                 basis[symbol] = dict(cost=order['amount'] + order['total_fee'], total_fee=order['total_fee'],
                                      slippage=order['slippage'])
                 continue
@@ -239,6 +248,7 @@ def match_positions(daily, holdings, trades, names):
             closed.append(dict(
                 symbol=symbol, name=names[symbol], entry_signal=buy["signal_date"], entry_date=buy["trade_date"],
                 entry_rank=buy["rank"], entry_price=buy["fill_price"], entry_quantity=buy["quantity"],
+                add_date=buy.get("add_date"), add_price=buy.get("add_price"), add_quantity=buy.get("add_quantity"),
                 entry_reason=buy["reason"], exit_signal=order["signal_date"], exit_date=day,
                 exit_price=order["fill_price"], exit_reason=order["reason"], exit_type=order.get("exit_type", ""),
                 hold_days=holding, delay_days=delay, **paired_cost(basis[symbol], order),

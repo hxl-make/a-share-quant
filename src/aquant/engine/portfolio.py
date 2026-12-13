@@ -8,7 +8,7 @@ from decimal import Decimal
 from aquant.config import round_money
 from aquant.engine.ledger import DailyLedgerEngine, Mark, Opening, ZERO
 from aquant.models import BacktestConfig, CorporateAction, DailyBar, OrderIntent, SecurityInfo, Side
-from aquant.payoff import ENTRY, PAYOFF, exit_signal
+from aquant.payoff import ENTRY, WEIGHTS, exit_signal
 from aquant.strategies import Strategy, get_strategy
 from aquant.strategies.behavior import golden_at_close, observe, trigger_for
 from aquant.strategies.rotation import ROTATIONS
@@ -41,7 +41,7 @@ class Signal:
 
 
 class _Allocation(Strategy):
-    """原策略提供入场。#35 候选只替换退出。保存 T 收盘排序和信号证据。"""
+    """复用原策略入场，保存 T 收盘排序和信号证据。各股独立记住首仓和追加机会。"""
 
     def __init__(self, name, weight, leaders):
         self.source = ENTRY.get(name, name)
@@ -51,19 +51,36 @@ class _Allocation(Strategy):
         self.weight = weight
         self.last: Signal | None = None
         self.exit_basis = {}
+        self.first_price = None
+        self.add_attempted = False
 
     def params(self):
         return {**self.strategy.params(), "position_weight": str(self.weight)}
 
     def on_close(self, view, portfolio):
-        if self.name in PAYOFF and portfolio.has_position:
+        if self.name in ENTRY and portfolio.has_position:
             prices = view.aligned_closes
-            self.exit_basis = dict(entry_aligned=portfolio.entry_price_aligned,
+            if self.name == "c_add":
+                if portfolio.holding_trading_days == 1:
+                    self.first_price = portfolio.entry_price_continuous
+                    self.add_attempted = False
+                # 成本账本照常合并两次成交。只有信号用的首仓锚保持不变。
+                portfolio = replace(portfolio, entry_price_continuous=self.first_price,
+                                    entry_price_aligned=self.first_price / view.cum_factors[-1])
+            self.exit_basis = dict(entry_aligned=portfolio.entry_price_aligned, is_st=int(view.current_bar.is_st),
                                    peak_close=max(prices[-portfolio.holding_trading_days:]),
                                    low5=min(prices[-6:-1]))
             # 买入初期的低点可能来自入场前或排名预热期，持仓序列本身不能还原。
             self.exit_basis.update({f"prior{i}": prices[-1-i] for i in range(1, 6)})
             orders, evidence = exit_signal(self.name, view, portfolio)
+            if (not orders and self.name == "c_add" and not self.add_attempted
+                    and not portfolio.has_pending_exit and not view.current_bar.is_suspended
+                    and not view.current_bar.is_st and prices[-1] >= Decimal("1.05") * portfolio.entry_price_aligned):
+                self.add_attempted = True
+                evidence = dict(close_t=prices[-1], held_at_signal=portfolio.holding_trading_days,
+                                **{k: self.exit_basis[k] for k in ("entry_aligned", "peak_close", "low5")})
+                orders = [OrderIntent(symbol=view.symbol, signal_date=view.as_of, side=Side.BUY,
+                                      target_weight=Decimal("0.10"), reason="收盘较首仓上涨至少 5%，仅追加一次 10%")]
         else:
             orders = self.strategy.on_close(view, portfolio)
             evidence = getattr(self.strategy, "evidence", {})
@@ -71,13 +88,16 @@ class _Allocation(Strategy):
             return []
         order, = orders
         trigger = "exit"
-        if order.side == Side.BUY:
-            if portfolio.has_position:
-                raise ValueError("组合不支持加仓。")
+        if order.side == Side.BUY and portfolio.has_position:
+            if self.name != "c_add":
+                raise ValueError("该组合不支持加仓。")
+            trigger = "add"
+        elif order.side == Side.BUY:
             trigger = (self.name.removeprefix("rot_") if self.source in (*ROTATIONS, *STRONG)
                        else trigger_for(self.source, observe(view), golden_at_close(view)))
-            reason = order.reason.split("，首次预算")[0] + f"，组合预算 {self.weight:.2%}"
-            order = replace(order, target_weight=self.weight, reason=reason)
+            weight = WEIGHTS[evidence["pool_rank"] - 1] if self.name == "c_weight" else self.weight
+            reason = order.reason.split("，首次预算")[0] + f"，组合预算 {weight:.2%}"
+            order = replace(order, target_weight=weight, reason=reason)
         # 次日拒卖时仍需追溯原信号，不能用重试日的新行情替换证据。
         self.last = Signal(order, view.current_bar.amount, trigger, dict(evidence))
         return [order]
@@ -85,8 +105,9 @@ class _Allocation(Strategy):
 
 def _rank(signals):
     sells = sorted(s for s, v in signals.items() if v.intent.side == Side.SELL)
-    buys = sorted((s for s, v in signals.items() if v.intent.side == Side.BUY),
+    buys = sorted((s for s, v in signals.items() if v.intent.side == Side.BUY and v.trigger != "add"),
                   key=lambda s: (signals[s].evidence.get("pool_rank", 0), -signals[s].turnover, s))
+    buys.extend(sorted(s for s, v in signals.items() if v.trigger == "add"))
     return [(s, None) for s in sells] + [(s, i) for i, s in enumerate(buys, 1)]
 
 
@@ -94,7 +115,8 @@ def _order(signal, rank, today=None, mark=None):
     intent = signal.intent
     row = dict(signal_date=intent.signal_date, trade_date=today, symbol=intent.symbol,
                side=intent.side.value, rank=rank, signal_amount=signal.turnover,
-               trigger=signal.trigger, reason=intent.reason, **signal.evidence)
+               trigger=signal.trigger, reason=intent.reason,
+               target_weight=intent.target_weight if intent.side == Side.BUY else None, **signal.evidence)
     if today is None:
         return dict(row, status="end", detail="末日新信号，无下一交易日")
     if mark is None:
@@ -132,7 +154,10 @@ def _execute(today, streams, openings, strategies, cash, limit):
             signals[s] = signal
     rows, marks = [], {}
     for s, rank in _rank(signals):
-        execute = rank is None or len(active) < limit
+        adding = signals[s].trigger == "add"
+        if adding and s not in active:
+            raise ValueError("加仓前必须持有首仓。")
+        execute = rank is None or adding or len(active) < limit
         mark = streams[s].send((cash, execute))
         if not isinstance(mark, Mark) or mark.cash < ZERO:
             raise ValueError(f"{s} 撮合结果异常")
@@ -151,7 +176,7 @@ def _execute(today, streams, openings, strategies, cash, limit):
 
 def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
                   initial_cash=Decimal("1000000.00"), limit=None, weight=None, *, leaders=None):
-    if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS, *STRONG, *PAYOFF):
+    if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS, *STRONG, *ENTRY):
         raise ValueError("组合只允许登记的策略。")
     source = ENTRY.get(name, name)
     if source in STRONG and leaders is None:
