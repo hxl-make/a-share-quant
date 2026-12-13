@@ -1,112 +1,17 @@
-"""#31 的日线输入、原策略比较和成本核算。#37 追加成交计入首仓成本。"""
+"""沿用 #31–#37 的组合汇总、成交配对、成本核算及全池名次导出。"""
 
-import csv
-import hashlib
-import json
 from collections import Counter, defaultdict
-from dataclasses import asdict
 from datetime import date
 from decimal import Decimal
-from pathlib import Path
 from statistics import median
 
-from aquant.data.store import DataStore
-from aquant.engine.portfolio import Instrument
-from aquant.models import BacktestConfig
-from aquant.runner import filter_bundle_window, run_single_backtest
-from aquant.strategies import get_strategy
-from aquant.strength import BASE_PRICE, STRENGTH_FIELDS, STRONG
 from aquant.config import round_money
 from aquant.payoff import ENTRY
+from aquant.strength import BASE_PRICE, STRENGTH_FIELDS, STRONG
 
-ROOT = Path("docs/reports/issue37_refine")
 CASH = Decimal("1000000.00")
+# 旧轮次回归测试使用的两个年度，#39 另有独立的单期裁决。
 END = {2025: date(2025, 12, 31), 2026: date(2026, 11, 30)}
-COUNTS = {2025: {"success": 351}, 2026: {"success": 242, "skipped": 55, "failed": 3}}
-INPUT_SHA = {
-    2025: "57abdcc6b941224b237fc650f101ef4e32b012f0bd006148dc96e7156e77bed6",
-    2026: "43bf25d4f7e55338d0755e548709995e7ece95ca730ad5ec1c355510656597b2",
-}
-
-
-def digest(records):
-    data = json.dumps(records, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    return hashlib.sha256(data.encode()).hexdigest()
-
-
-def market_digest(bundle):
-    """核对全部原始行情、交易日历、公司行为和证券信息。"""
-    return digest({
-        "bars": [asdict(b) for b in bundle.bars], "calendar": bundle.trading_calendar,
-        "actions": [asdict(a) for a in bundle.corp_actions], "security": asdict(bundle.security_info),
-    })
-
-
-def ledger_digest(result):
-    return digest({key: [asdict(v) for v in getattr(result, key)]
-                   for key in ("trades", "closed_trades", "daily_equity", "dividends", "rejections")})
-
-
-def load_pool(folder, year):
-    path = Path(folder) / f"{year}.csv"
-    # 忽略 BOM 和 Git 在 Windows 上自动转换的行尾。
-    content = path.read_text(encoding="utf-8-sig")
-    if hashlib.sha256(content.encode()).hexdigest() != INPUT_SHA[year]:
-        raise ValueError(f"{year} 年 #11 输入清单校验失败。")
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    if (Counter(r["status"] for r in rows) != COUNTS[year]
-            or len({r["code"] for r in rows}) != len(rows)):
-        raise ValueError(f"{year} 年样本计数或代码不符。")
-    return rows
-
-
-def read_market(store, record, start, end, fetch_missing=False):
-    code = record["code"]
-    sid = record["snapshot_id"]
-    if not store.has_snapshot(sid):
-        # 其他机器可以使用内容完全相同的快照，不依赖本机路径或抓取时间。
-        cached = store.find_latest_snapshot(code, start, end, require_valid=True)
-        if cached and market_digest(store.load_snapshot(cached.snapshot_id)) == record["market_sha256"]:
-            sid = cached.snapshot_id
-        elif fetch_missing:
-            from aquant.data.baostock_src import fetch_from_baostock
-
-            raw = fetch_from_baostock(code, start, end)
-            if raw.warnings:
-                raise ValueError(f"{code} 免费源数据不完整，停止复现。{raw.warnings}")
-            meta = store.write_snapshot(
-                code, start, end, raw.bars, raw.trading_calendar, raw.corp_actions, raw.security_info,
-                "baostock", has_independent_calendar=True, has_corp_actions=True, has_security_status=True,
-            )
-            sid = meta.snapshot_id
-        else:
-            raise ValueError(f"{code} 缺少匹配的本地快照 {sid}，请使用冻结数据库或显式指定 --fetch-missing。")
-    bundle = store.load_snapshot(sid)
-    if market_digest(bundle) != record["market_sha256"]:
-        raise ValueError(f"{code} 的行情、日历、证券资料或公司行为与冻结数据不符，不能替换原样本。")
-    return bundle
-
-
-def load_instruments(year, db, fetch_missing=False):
-    start, end = date(year, 1, 1), END[year]
-    store = DataStore(db)
-    pool = {}
-    for source in load_pool(ROOT / "inputs", year):
-        if source["status"] != "success":
-            continue
-        code = source["code"]
-        bundle = read_market(store, source, start, end, fetch_missing)
-        baseline, _, _ = run_single_backtest(
-            bundle, code, start, end, get_strategy("ma_cross"), Decimal("100000.00"), 1, write_reports=False,
-        )
-        if ledger_digest(baseline) != source["ledger_sha256"]:
-            raise ValueError(f"{year} {code} 的单股基线与 #11 不符。")
-        bars, cal, actions = filter_bundle_window(bundle, start, end)
-        pool[code] = Instrument(BacktestConfig(code, start, end, CASH), bars, actions, bundle.security_info, cal)
-    print(f"{year} 年 {len(pool)} 份行情及单股基线账本摘要核对通过。", flush=True)
-    return pool
-
 
 ORDER_FIELDS = (
     "signal_date,trade_date,symbol,side,rank,signal_amount,trigger,reason,status,detail,"

@@ -28,3 +28,6 @@ docs/reports/issue35_payoff/*.html text eol=lf
 docs/reports/issue37_refine/*.csv text eol=lf
 docs/reports/issue37_refine/inputs/*.csv text eol=lf
 docs/reports/issue37_refine/*.html text eol=lf
+docs/reports/issue39_oos/*.csv text eol=lf
+docs/reports/issue39_oos/inputs/*.csv text eol=lf
+docs/reports/issue39_oos/*.html text eol=lf
