@@ -10,3 +10,6 @@ docs/reports/issue23_winrate/inputs/*.csv text eol=lf
 docs/reports/issue25_announcements/*.csv text eol=lf
 docs/reports/issue25_announcements/*.html text eol=lf
 docs/reports/issue25_announcements/inputs/*.csv text eol=lf
+docs/reports/issue26_dual/*.csv text eol=lf
+docs/reports/issue26_dual/*.html text eol=lf
+docs/reports/issue26_dual/inputs/*.csv text eol=lf
