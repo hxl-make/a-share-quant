@@ -33,28 +33,38 @@ class _Member(_Allocation):
         return [intent]
 
 
-def _start(x, strategy):
-    stream = DailyLedgerEngine().sessions(replace(x.config, initial_cash=CAPITAL), strategy, x.bars,
+def _start(x, strategy, principal):
+    stream = DailyLedgerEngine().sessions(replace(x.config, initial_cash=principal), strategy, x.bars,
                                           x.corp_actions, x.security_info, x.trading_calendar)
     opening = next(stream)
     while opening.day < strategy.first_day:
         if opening.has_position or opening.orders or opening.paid or opening.new_dividends:
             raise ValueError("预热产生订单、持仓或现金流。")
-        mark = stream.send((CAPITAL, True))
-        if not isinstance(mark, Mark) or mark.cash != CAPITAL or mark.shares or mark.receivable:
+        mark = stream.send((principal, True))
+        if not isinstance(mark, Mark) or mark.cash != principal or mark.shares or mark.receivable:
             raise ValueError("预热触动资金。")
-        opening = stream.send((CAPITAL, ZERO, CAPITAL))
+        opening = stream.send((principal, ZERO, principal))
     if opening.day != strategy.first_day:
         raise ValueError("缺少证券首个有效交易日。")
     return stream, opening
 
 
-def rolling_portfolio(spans, eligible, name, leaders=None):
+def rolling_portfolio(spans, eligible, name, leaders=None, *, initial_cash=CAPITAL):
     if name not in NAMES or (name == "c_weight" and leaders is None):
         raise ValueError("只接受三组冻结策略，E 须传入全池榜单。")
     limit, weight = allocation(name)
     selected = {(r["date"], r["symbol"]): r for r in leaders or ()
                 if r["strategy"] == "strong_reclaim" and r["qualified"] and 1 <= r["pool_rank"] <= 5}
+    def member(first, last, outgoing):
+        return _Member(name, weight, selected, first, last, outgoing)
+
+    return replay(spans, eligible, initial_cash, limit, member, _execute, _rank)
+
+
+def replay(spans, eligible, initial_cash, limit, policy_for, execute, rank_signals):
+    """共享 #41 的会话、资金、跨年与日结逻辑，仅由调用者指定信号与开盘排队。"""
+    if initial_cash <= 0:
+        raise ValueError("本金必须大于零。")
     starts, actions, calendar = defaultdict(list), {}, set()
     for x in spans:
         symbol = x.config.symbol
@@ -68,16 +78,16 @@ def rolling_portfolio(spans, eligible, name, leaders=None):
     if not calendar:
         raise ValueError("没有交易日。")
     final_day = max(calendar)
-    cash = peak = initial_cash = CAPITAL
+    cash = peak = initial_cash
     streams, strategies, openings = {}, {}, {}
     result, previous_reserved, events = PortfolioResult(), ZERO, []
     for today in sorted(calendar):
         for symbol, x, last in sorted(starts[today], key=lambda item: item[0]):
             if symbol in streams:
                 raise ValueError(f"{symbol} 证券账本在同一天重复启动。")
-            policy = _Member(name, weight, selected, today, last, last != final_day)
+            policy = policy_for(today, last, last != final_day)
             strategies[symbol] = policy
-            streams[symbol], openings[symbol] = _start(x, policy)
+            streams[symbol], openings[symbol] = _start(x, policy, initial_cash)
         symbols = sorted(streams)
         if {s for s in symbols if strategies[s].last_day >= today} != eligible[today.year]:
             raise ValueError(f"{today} 正在交易的股票与本年冻结名单不符。")
@@ -87,7 +97,7 @@ def rolling_portfolio(spans, eligible, name, leaders=None):
         new_events = [e for o in openings.values() for e in o.new_dividends]
         events.extend(new_events)
         entitled = sum((e.gross_cash_amount for e in new_events), ZERO)
-        cash, marks, orders = _execute(today, streams, openings, strategies, cash + paid, limit)
+        cash, marks, orders = execute(today, streams, openings, strategies, cash + paid, limit)
         result.orders.extend(orders)
 
         reserved = sum((m.receivable for m in marks.values()), ZERO)
@@ -129,7 +139,7 @@ def rolling_portfolio(spans, eligible, name, leaders=None):
             row.update(strategies[row["symbol"]].exit_basis)
 
     final = {s: p.last for s, p in strategies.items() if p.last and p.last.intent.signal_date == today}
-    result.orders.extend(_order(final[s], rank) for s, rank in _rank(final))
+    result.orders.extend(_order(final[s], rank) for s, rank in rank_signals(final))
     for e in events:
         a = actions[e.symbol, e.ex_date]
         result.dividends.append(dict(

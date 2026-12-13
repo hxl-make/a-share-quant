@@ -1,0 +1,7 @@
+﻿strategy,window,days,invested_days,net_pnl,anchor_pnl,e_pnl
+half,idle,401,400,-11071.98,-8654.61,-2417.37
+half,sep2024,19,19,8748.48,8748.48,0
+shared,idle,401,400,-15594.34,-13337.44,-2256.90
+shared,sep2024,19,19,12953.27,12953.27,0
+reserve,idle,401,400,-7292.03,-2925.25,-4366.78
+reserve,sep2024,19,19,8741.54,8741.54,0

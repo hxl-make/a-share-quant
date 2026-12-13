@@ -33,3 +33,4 @@ docs/reports/issue39_oos/inputs/*.csv text eol=lf
 docs/reports/issue39_oos/*.html text eol=lf
 docs/reports/issue41_years/** text eol=lf
 docs/issue41_sources/** text eol=lf
+docs/reports/issue43_duo/** text eol=lf
