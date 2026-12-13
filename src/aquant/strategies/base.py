@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import date
 import importlib
 import importlib.util
 import inspect
@@ -18,6 +19,9 @@ class Strategy(ABC):
     """策略基类：仅在收盘后读取截至当日的只读数据，不得直接联网或修改账户账本。"""
 
     name: str = "base"
+
+    def validate_backtest(self, symbol: str, start_date: date) -> None:
+        """在读取第一根日线前校验策略使用的外部输入。"""
 
     @abstractmethod
     def on_close(

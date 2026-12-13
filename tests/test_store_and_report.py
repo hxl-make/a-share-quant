@@ -575,43 +575,40 @@ class TempAutoDiscoverStrategy(Strategy):
     # 方式 1：在 src/aquant/strategies/ 仅新增 1 个文件（不改 __init__.py），新进程调用 CLI --strategy temp_auto_discover
     import aquant.strategies as strat_pkg
 
-    pkg_dir = Path(strat_pkg.__file__).parent
-    drop_file = pkg_dir / "_tmp_drop_in_test_only.py"
-    # 注意：非下划线开头才会被自动发现
-    drop_file = pkg_dir / "tmp_drop_in_strategy_test.py"
-    try:
-        drop_file.write_text(strat_code, encoding="utf-8")
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "aquant",
-                "--db",
-                str(db_path),
-                "backtest",
-                "--symbol",
-                "600000.SH",
-                "--start",
-                bars[0].trade_date.isoformat(),
-                "--end",
-                bars[-1].trade_date.isoformat(),
-                "--strategy",
-                "temp_auto_discover",
-                "--offline",
-                "--output-dir",
-                str(out_dir),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-        assert "temp_auto_discover" in proc.stdout
-        assert any(p.name.endswith(".html") and "temp_auto_discover" in p.name for p in out_dir.iterdir())
-    finally:
-        if drop_file.exists():
-            drop_file.unlink()
+    # 只向测试副本投放插件，避免并行回放在发现或导入时遇到临时模块。
+    src = tmp_path / "src"
+    shutil.copytree(Path(strat_pkg.__file__).parents[1], src / "aquant", ignore=shutil.ignore_patterns("__pycache__"))
+    drop_file = src / "aquant" / "strategies" / "tmp_drop_in_strategy_test.py"
+    drop_file.write_text(strat_code, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "aquant",
+            "--db",
+            str(db_path),
+            "backtest",
+            "--symbol",
+            "600000.SH",
+            "--start",
+            bars[0].trade_date.isoformat(),
+            "--end",
+            bars[-1].trade_date.isoformat(),
+            "--strategy",
+            "temp_auto_discover",
+            "--offline",
+            "--output-dir",
+            str(out_dir),
+        ],
+        env=dict(os.environ, PYTHONPATH=str(src)),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "temp_auto_discover" in proc.stdout
+    assert any(p.name.endswith(".html") and "temp_auto_discover" in p.name for p in out_dir.iterdir())
 
     # 方式 2：仓库外独立单个策略文件，新进程调用 --strategy-file
     standalone_file = tmp_path / "my_standalone_strat.py"
