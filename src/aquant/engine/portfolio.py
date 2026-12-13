@@ -10,6 +10,7 @@ from aquant.engine.ledger import DailyLedgerEngine, Mark, Opening, ZERO
 from aquant.models import BacktestConfig, CorporateAction, DailyBar, OrderIntent, SecurityInfo, Side
 from aquant.strategies import Strategy, get_strategy
 from aquant.strategies.behavior import golden_at_close, observe, trigger_for
+from aquant.strategies.rotation import ROTATIONS
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class Signal:
     intent: OrderIntent
     turnover: Decimal
     trigger: str
+    evidence: dict = field(default_factory=dict)
 
 
 class _Allocation(Strategy):
@@ -57,10 +59,12 @@ class _Allocation(Strategy):
         if order.side == Side.BUY:
             if portfolio.has_position:
                 raise ValueError("组合不支持加仓。")
-            trigger = trigger_for(self.name, observe(view), golden_at_close(view))
+            trigger = (self.name.removeprefix("rot_") if self.name in ROTATIONS
+                       else trigger_for(self.name, observe(view), golden_at_close(view)))
             reason = order.reason.split("，首次预算")[0] + f"，组合预算 {self.weight:.2%}"
             order = replace(order, target_weight=self.weight, reason=reason)
-        self.last = Signal(order, view.current_bar.amount, trigger)
+        # 次日拒卖时仍需追溯原信号，不能用重试日的新行情替换证据。
+        self.last = Signal(order, view.current_bar.amount, trigger, dict(getattr(self.strategy, "evidence", {})))
         return [order]
 
 
@@ -75,7 +79,7 @@ def _order(signal, rank, today=None, mark=None):
     intent = signal.intent
     row = dict(signal_date=intent.signal_date, trade_date=today, symbol=intent.symbol,
                side=intent.side.value, rank=rank, signal_amount=signal.turnover,
-               trigger=signal.trigger, reason=intent.reason)
+               trigger=signal.trigger, reason=intent.reason, **signal.evidence)
     if today is None:
         return dict(row, status="end", detail="末日新信号，无下一交易日")
     if mark is None:
@@ -86,12 +90,17 @@ def _order(signal, rank, today=None, mark=None):
     trade = mark.trade
     if not trade or trade.signal_date != intent.signal_date or trade.side != intent.side:
         raise ValueError(f"{today} 订单与成交不符 {intent.symbol}")
-    row.update(status="filled", detail="开盘成交", quantity=trade.quantity, fill_price=trade.fill_price,
+    direction = 1 if trade.side == Side.BUY else -1
+    row.update(raw_open=trade.raw_open_price,
+               slippage=(trade.fill_price - trade.raw_open_price) * direction * trade.quantity,
+               status="filled", detail="开盘成交", quantity=trade.quantity, fill_price=trade.fill_price,
                amount=trade.amount, commission=trade.commission, transfer_fee=trade.transfer_fee,
                stamp_tax=trade.stamp_tax, total_fee=trade.total_fee,
                cash_after=trade.cash_after, position_after=trade.position_after)
     if mark.closed:
-        row.update(net_pnl=mark.closed.net_pnl, net_return=mark.closed.net_return)
+        row.update(net_pnl=mark.closed.net_pnl, net_return=mark.closed.net_return,
+                   entry_cost_total=mark.closed.entry_cost_total, dividend_income=mark.closed.dividend_income,
+                   exit_proceeds_net=mark.closed.exit_proceeds_net)
     return row
 
 
@@ -127,8 +136,8 @@ def _execute(today, streams, openings, strategies, cash, limit):
 
 def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
                   initial_cash=Decimal("1000000.00"), limit=10, weight=Decimal("0.10")):
-    if name not in ("ma_cross", "ma_anchor_break"):
-        raise ValueError("组合只允许登记的两种策略。")
+    if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS):
+        raise ValueError("组合只允许登记的策略。")
     if not instruments or limit < 1 or not ZERO < weight <= 1 or initial_cash <= ZERO:
         raise ValueError("组合需要股票、正本金、有效持仓上限及预算。")
     result = PortfolioResult()

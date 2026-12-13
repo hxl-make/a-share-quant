@@ -13,3 +13,6 @@ docs/reports/issue25_announcements/inputs/*.csv text eol=lf
 docs/reports/issue26_dual/*.csv text eol=lf
 docs/reports/issue26_dual/*.html text eol=lf
 docs/reports/issue26_dual/inputs/*.csv text eol=lf
+docs/reports/issue29_rotation/*.csv text eol=lf
+docs/reports/issue29_rotation/*.html text eol=lf
+docs/reports/issue29_rotation/inputs/*.csv text eol=lf
