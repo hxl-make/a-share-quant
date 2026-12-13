@@ -225,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 7) select
     p_sel = sub.add_parser(
         "select",
-        help="在回测起点前按盘前 20 日日收益波动率 <= 3% 冻结选股名单（annual_lowvol20_ma_cross_v1）",
+        help="在回测起点前按盘前 20 日日收益波动率 <= 3%% 冻结选股名单（annual_lowvol20_ma_cross_v1）",
     )
     p_sel.add_argument("--pool", required=True, help="待筛选冻结股票池 JSON 路径")
     p_sel.add_argument("--start", required=True, help="回测开始日期 YYYY-MM-DD（选股截止于其前最后一个交易日）")

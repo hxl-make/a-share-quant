@@ -5,11 +5,11 @@ from decimal import Decimal as D
 
 import pytest
 
+from aquant._issue33.strategy import build_panel
 from aquant.engine.portfolio import Instrument
 from aquant.models import BacktestConfig, DailyBar
 from aquant.reclaim_grid import CELLS, ORIGIN, Cell, account, first_four
 from aquant.reclaim_study import attribution, compare
-from aquant.strength import build_panel
 
 
 def stock(i, tail):

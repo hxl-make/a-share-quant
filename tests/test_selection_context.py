@@ -9,7 +9,7 @@ import duckdb
 import pytest
 
 from aquant.config import DataIntegrityError
-from aquant.data import baostock_src
+from aquant.data import selection_source
 from aquant.data.baostock_src import BaoStockFetchResult
 from aquant.data.store import DataStore
 from aquant.models import DailyBar, SecurityInfo
@@ -93,12 +93,12 @@ def test_source_calendar_requires_explicit_closed_days(monkeypatch: pytest.Monke
         {"calendar_date": "2025-12-05", "is_trading_day": "1"},
         {"calendar_date": "2025-12-07", "is_trading_day": "0"},
     ]
-    monkeypatch.setattr(baostock_src.bs, "query_trade_dates", lambda **_: None)
-    monkeypatch.setattr(baostock_src, "_consume_result_rows", lambda *_: rows)
+    monkeypatch.setattr(selection_source.bs, "query_trade_dates", lambda **_: None)
+    monkeypatch.setattr(selection_source, "_consume_result_rows", lambda *_: rows)
     with pytest.raises(DataIntegrityError, match="日历未完整覆盖"):
-        baostock_src._query_trade_calendar("2025-12-05", "2025-12-07")
+        selection_source._query_trade_calendar("2025-12-05", "2025-12-07")
     rows.append({"calendar_date": "2025-12-06", "is_trading_day": "0"})
-    assert baostock_src._query_trade_calendar("2025-12-05", "2025-12-07") == [date(2025, 12, 5)]
+    assert selection_source._query_trade_calendar("2025-12-05", "2025-12-07") == [date(2025, 12, 5)]
 
 
 def test_selection_requires_matching_dates_and_pool(tmp_path: Path) -> None:

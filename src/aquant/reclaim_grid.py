@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from decimal import Decimal
 from itertools import product
 
-from aquant.engine.portfolio import run_portfolio
-from aquant.strategies.rotation import ExitRules
-from aquant.strength import build_panel
-from aquant.strength_study import CASH, EXPORT, ROOT, add_result, load_instruments, load_pool, rank_evidence
+from aquant._issue33.portfolio import run_portfolio
+from aquant._issue33.strategy import ExitRules, build_panel
+from aquant._issue33.study import ROOT, add_result, load_instruments
+from aquant.strength_study import CASH, EXPORT, load_pool, rank_evidence
 
 
 SIGNAL = "strong_reclaim"

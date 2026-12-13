@@ -180,7 +180,9 @@ def study(databases, output, fetch_missing=False):
             shutil.copyfile(ROOT / "inputs" / f"{year}.csv", output / "inputs" / f"{year}.csv")
     for name, fields in FIELDS.items():
         with (output / f"{name}.csv").open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, ["year", "strategy", *fields], lineterminator="\n")
+            # 组合引擎后来扩展了订单证据列，#21 的三张订单表仍按原列导出。
+            extras = "ignore" if name in ("orders", "trades", "squeezed") else "raise"
+            writer = csv.DictWriter(f, ["year", "strategy", *fields], lineterminator="\n", extrasaction=extras)
             writer.writeheader()
             writer.writerows(tables[name])
     print("两期组合相对改善" + ("成立" if all(passed) else "未成立"), flush=True)

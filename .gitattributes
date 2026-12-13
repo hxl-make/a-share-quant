@@ -1,6 +1,9 @@
 *.bat text eol=crlf
 *.py text eol=lf
 *.md text eol=lf
+# Windows 检出也保留报表原文的 LF 换行和截图的原始字节。
+docs/reports/** text=auto eol=lf
+docs/reports/**/*.png -text
 docs/reports/issue21_portfolio/*.csv text eol=lf
 docs/reports/issue21_portfolio/*.html text eol=lf
 docs/reports/issue21_portfolio/inputs/*.csv text eol=lf

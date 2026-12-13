@@ -2,6 +2,55 @@
 
 在个人电脑上本地运行的 A 股量化策略研究与回测软件。
 
+## 当前研究策略与验证进度
+
+**反攻 E 名次预算（`c_weight`）已冻结，待 2027 年新数据检验。** 2023 年 1 月 3 日至 2026 年 11 月 30 日，10 万元连续账户期末 113,684.31 元，累计 +13.68%，最大回撤 −30.45%。2024 年单独样本外检验失败，利润依赖少数交易。现有结果不足以证明能稳定获利。
+
+[当前策略与冻结规则](docs/current_strategy.md) · [17 轮研究总结](docs/research_summary.md) · [合并清单与复核步骤](docs/integration.md) · [四年三账户报表](docs/reports/issue41_years/index.html)
+
+安装下方依赖后，在仓库根目录的 PowerShell 中运行 `$env:PYTHONPATH = (Resolve-Path 'src').Path`，再运行 `python -m aquant.current` 校验定版配置。持有 #41 本地数据的用户可运行 `python -m aquant.current --replay data/issue41`。单股 demo 仍用均线金叉 `ma_cross`，方便与早期结果对照。
+
+<details>
+<summary>各轮研究、方法与离线报表（从新到旧）</summary>
+
+[双策略互补检验](docs/issue43_duo.md) · [事前登记](docs/issue43_plan.md) · [六组净值图及交易明细](docs/reports/issue43_duo/index.html)。2023 年初每组投入 10 万元，连续运行至 2026 年 11 月 30 日。仓库根目录可执行 `python tools/verify_issue43.py` 离线核对报表。
+
+[2023–2026 三个 10 万元账户连续回测](docs/issue41_years.md) · [离线交互报表](docs/reports/issue41_years/index.html) · [时点名单和复核方法](docs/issue41_methods.md)。每户只投入一次，跨年滚动至 2026 年 11 月 30 日。可在仓库根目录运行 `python tools/verify_issue41.py` 独立核对报表。
+
+[研究 #39 · 2024 年样本外检验](docs/issue39_oos.md) · [规则和时点池](docs/issue39_methods.md) · [离线 HTML 与 CSV](docs/reports/issue39_oos/)。冻结 E 名次预算在 2024 年未能超过 C 和 #21。
+
+[研究 #37 · 反攻短退的三项改动](docs/issue37_refine.md) · [原版分析与预登记](docs/issue37_methods.md) · [离线报表与 CSV](docs/reports/issue37_refine/)。名次预算在两期样本内通过，收益依赖少数大赢家，仍需全新样本验证。
+
+**#35 赢多输少试验**　[结论和复跑说明](docs/issue35_payoff.md) · [旧账本分析与事前登记](docs/issue35_methods.md) · [离线报表](docs/reports/issue35_payoff/index.html)。保留两种入场，仅调整持仓退出纪律。选择年份查看净值、回撤、未平仓贡献和盈亏分布。三个候选均未在两期同时超过 #21 的净收益。
+
+**#33 反攻领先研究**　[两期归因及复核步骤](docs/issue33_reclaim.md) · [事前口径](docs/issue33_methods.md) · [离线交互报表](docs/reports/issue33_reclaim/index.html)。两期共 164 个独立账户，含每期 81 格敏感性网格和一组事后屏蔽最大四笔盈利的压力情形。原规则未通过两期检验，未据网格挑选新版。
+
+**#31 短线强信号研究**　[试验结果与复跑说明](docs/issue31_strength.md) · [事前规则](docs/issue31_methods.md) · [离线报表](docs/reports/issue31_strength/index.html)。只买全池前五名的三个候选均未通过两期检验。下载后用浏览器打开 HTML，可按日查排名、订单、持仓及每笔实际成本。
+
+**单账户短线轮动（#29）**　[研究结果与复跑方法](docs/issue29_rotation.md) · [交易成本与预登记](docs/issue29_methods.md) · [离线交互报告](docs/reports/issue29_rotation/index.html)。每组共用一个 100 万元账户，正常持有 1 至 3 个交易日。下载后打开 HTML，可按净值日期查持仓、按退出原因查逐笔盈亏。三组都未通过两期验证。
+
+**胜率与平均净收益能否同时提高（#26）**　[结论、案例与复跑](docs/issue26_dual.md) · [盲区分析和事前登记](docs/issue26_methods.md) · [离线交互报表](docs/reports/issue26_dual/index.html)。三项候选均未通过两期检验，原策略保持不变。下载后打开 HTML，可查看逐股信号，并将胜率变化拆到实际买卖记录。
+
+**公告类型与股价位置（#25）**　[结论与复跑方法](docs/issue25_announcements.md) · [博弈分析与事前登记](docs/issue25_methods.md) · [离线交互报告](docs/reports/issue25_announcements/index.html)。下载后打开 HTML，可按公告编号核对每笔交易、位置和触发原因。三项候选均未通过双对照检验。
+
+**提高胜率的逐股实验（#23）**　[研究结论和复跑方法](docs/issue23_winrate.md) · [量化手法与预登记](docs/issue23_methods.md) · [本地交互报告](docs/reports/issue23_winrate/index.html)。用浏览器打开下载的 HTML，查看两组对照及三个候选的净值、逐股分布和每笔胜率变化来源。
+
+**共享账户组合回测（#21）**　[研究说明及复跑命令](docs/issue21_portfolio.md) · [本地交互报告](docs/reports/issue21_portfolio/index.html) · [四组结果 CSV](docs/reports/issue21_portfolio/summary.csv)。下载后直接用浏览器打开 HTML，可查双策略净值、成交原因、未获名额的信号和每日持仓。原有单股与批量命令保持原口径。
+
+[个股行为与均线策略实验](docs/issue19_behavior.md) · [两期指标](docs/reports/issue19_behavior/summary.csv) · [交互报告目录](docs/reports/issue19_behavior/)。下载报表目录后，打开 `index.html`，可按股票和日期核对突破、回本卖压代理、恐慌收复、持仓占用和执行结果。
+
+[市场情绪与金叉实验](docs/issue17_sentiment.md) · [两期汇总](docs/reports/issue17_sentiment/summary.csv) · [交互报表目录](docs/reports/issue17_sentiment/)。下载完整报表目录，打开 `index.html`，按交易日查看市场情绪、金叉、拦截和实际成交。
+
+[均线优化实验与复现步骤](docs/issue15_ma.md) · [两期指标表](docs/reports/issue15_ma/summary.csv) · [交互报告目录](docs/reports/issue15_ma/)。下载报告目录后，用浏览器打开 `index.html`，可以按股票查每次金叉通过或被拦截的原因。
+
+[短线日线研究与复跑方法](docs/issue13_daily_patterns.md)　·　[2025 年曲线](docs/reports/issue13_daily_patterns/preview_2025.png)　·　[2026 年沪深 300 曲线](docs/reports/issue13_daily_patterns/preview_2026.png)　·　[逐股与信号报表](docs/reports/issue13_daily_patterns/)
+
+Issue #13 新增首板次日跟随、N 字再封板和断板反弹三种研究策略。三者均未达到事前锁定的验证标准，默认策略保持 `ma_cross`。下载报表目录后可直接打开 `index.html`，用 `python tools/verify_issue13.py` 离线核对 8 份 CSV。
+
+[低波动选股与均线基线对照（#11）](docs/reports/issue11_lowvol20/index.html)
+
+</details>
+
 - **零费用**：全部采用免费数据源（BaoStock 主源 + 腾讯不复权历史日线备用），不购买任何付费数据或服务。
 - **本地优先**：原始日线、交易日历、公司行为与冻结快照全部存储在本地单个 DuckDB 文件中，断网可用同一快照精确复现回测。
 - **A 股规则与防作弊**：纯 Python 确定性日线账本（`Decimal` 分厘对账），内置 T+1、开盘涨跌停封板判定 + 法定区间滑点截断、100 股一手买 / 零股尾数整笔卖出（不可拆分）、按成交日生效的费率表（2015-08-01 起核实，含 2022-04-29 沪深过户费减半、2023-08-28 印花税减半与最低 5 元佣金）、除权除息登记/到账分离与交易所参考价口径、以及严格无前视偏差的信号日对齐价格窗口。

@@ -343,7 +343,9 @@ def publish(output, tables, render=True):
             shutil.copyfile(inputs / name, stage / "inputs" / name)
         for name, fields in EXPORT.items():
             with (stage / f"{name}.csv").open("w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.DictWriter(f, ["year", "strategy", *fields], lineterminator="\n")
+                # 保留 #29 的成交和信号证据列，排除后来新增的订单字段。
+                extras = "ignore" if name in ("orders", "trades", "squeezed") else "raise"
+                writer = csv.DictWriter(f, ["year", "strategy", *fields], lineterminator="\n", extrasaction=extras)
                 writer.writeheader()
                 writer.writerows(tables[name])
         if render:

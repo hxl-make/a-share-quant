@@ -81,6 +81,7 @@ def run_single_backtest(
     write_reports: bool = True,
 ) -> tuple[BacktestResult, Optional[Path], dict[str, Path]]:
     """demo / backtest / batch 共用的单股确定性回测入口。"""
+    strategy.validate_backtest(normalize_symbol(symbol), start_date)
     validate_snapshot_for_backtest(bundle, symbol=symbol, start_date=start_date, end_date=end_date)
 
     bars, cal, acts = filter_bundle_window(bundle, start_date, end_date)

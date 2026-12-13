@@ -39,11 +39,10 @@ from aquant.config import (
 )
 from aquant.data.baostock_src import (
     BaoStockFetchResult,
-    _query_trade_calendar,
     _raise_if_result_error,
     fetch_from_baostock,
-    fetch_from_baostock_in_session,
 )
+from aquant.data.selection_source import _query_trade_calendar, fetch_from_baostock_in_session
 from aquant.data.store import DataStore
 from aquant.data.schema import SNAPSHOT_VERIFICATION_VERSION
 from aquant.models import DailyBar, SecurityInfo

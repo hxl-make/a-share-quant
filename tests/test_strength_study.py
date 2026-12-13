@@ -1,10 +1,38 @@
 """独立验证裁决、单笔期望、部分平仓分摊与空仓口径。"""
 
+import csv
 from decimal import Decimal as D
 
 import pytest
 
+from aquant import payoff_study, strength_study
 from aquant.strength_study import STRONG, exposure, paired_cost, rank_evidence, verdict
+
+
+@pytest.mark.parametrize(("study", "root"), [
+    (strength_study, strength_study.STRENGTH_ROOT),
+    (payoff_study, payoff_study.ROOT),
+])
+def test_historical_export_keeps_frozen_columns_without_mutating_current_ledger(study, root, tmp_path):
+    tables = {key: [] for key in study.EXPORT}
+    for name in ("orders", "holdings", "closed"):
+        tables[name].append(dict(year=2025, strategy="ma_anchor_break", symbol="000001.SZ",
+                                 target_weight=D(".1"), is_st=0, add_date=None, peak_close=D("12.30")))
+    study.publish(tmp_path, tables, render=False)
+    for name in study.EXPORT:
+        with (root / f"{name}.csv").open(encoding="utf-8-sig", newline="") as frozen:
+            header = next(csv.reader(frozen))
+        with (tmp_path / f"{name}.csv").open(encoding="utf-8-sig", newline="") as output:
+            rows = csv.DictReader(output)
+            assert rows.fieldnames == header
+            if tables[name]:
+                row = next(rows)
+                assert row["symbol"] == "000001.SZ"
+                assert row.get("peak_close") == ("12.30" if study is payoff_study else None)
+    assert tables["orders"][0]["target_weight"] == D(".1")
+    assert tables["holdings"][0]["is_st"] == 0
+    assert "add_date" in tables["closed"][0]
+    assert {p.name for p in (tmp_path / "inputs").glob("*.csv")} == {"2025.csv", "2026.csv", *study.EXTERNAL}
 
 
 def _score(year, strategy, equity, wins, n):

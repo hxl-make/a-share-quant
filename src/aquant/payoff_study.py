@@ -1,11 +1,37 @@
-"""#35 的预登记口径。保留原表头，供 #37 在新增列前逐表重验两个对照。"""
+"""#35 预登记 7668082611。只用两期净收益裁决，胜率和回撤单列。"""
 
-from collections import defaultdict
+import csv
+import hashlib
+import io
+from collections import Counter, defaultdict
 from decimal import Decimal
+from pathlib import Path
 
-from aquant.payoff import PAYOFF
-from aquant.strength_study import END, EXPORT as PRIOR, ZERO
+from aquant.payoff import ENTRY, PAYOFF
+from aquant.strength_study import (
+    END, EXPORT as PRIOR, ZERO, add_result, load_pool, publish_legacy, rank_evidence, simulate_legacy, study_args,
+)
 
+ROOT = Path("docs/reports/issue35_payoff")
+CONTROLS = ("ma_anchor_break", "strong_reclaim")
+NAMES = (*CONTROLS, *PAYOFF)
+RANKED = tuple(k for k in NAMES if ENTRY.get(k, k) == "strong_reclaim")
+# #31 提交 1063f08，取两个对照全部原列，保留原行序，UTF-8 无 BOM 及 LF。
+CONTROL_SHA = {
+    "closed": "a1211c0c47161fe15fcdc1d4ebf91152ce34beb0159db9253fb47507e6a88160",
+    "daily": "e7174fca8708b3e5157125d97de37c2702f59f1ef32a22be5a3a0540b6bcf6df",
+    "dividends": "964cbf7935a9fd0849a6b80e79b10e6821cde163bfce12fa0a0b697e7ceb4096",
+    "holdings": "f03ef6f86cdd03ce75f79e324086e4b58014099ddcaf206ab2ebbc9ecb6764b1",
+    "monthly": "c80906cc2c7f1588f0b24f91f6089cf587f1bf8a46d9bfd680c8fc5b6319bbc4",
+    "orders": "7cc5b2fcd77747f73e367ca9db1d2e32be16bd671a55efc8960f9f05ea6af46b",
+    "squeezed": "8723388cf82819534efb21c725e1d3d536eca94761c553077428a71df4f4391f",
+    "summary": "0ae26398225b3f786db9a6ce3229dff42bd3670d7a46ae60c090aea0e0d75424",
+    "trades": "16bc4eda4b87588cf0a6cb44fdca1144eae312ca1a75089e3956c37388ffd4b2",
+}
+EXTERNAL = {
+    "portfolio21.csv": "7932a2b1a2f3b995c90b98c562b060baa726963711999341564e75c687182b52",
+    "strength31.csv": "db2cd424c322414aed82c1f1abe92a2aa4901f046477b742795ea560391753b4",
+}
 EXPORT = {
     **PRIOR,
     **{k: PRIOR[k] + ["peak_close", "low5"] for k in ("orders", "trades", "squeezed")},
@@ -104,3 +130,94 @@ def verdict(rows, candidate):
     found = [r for r in rows if r["strategy"] == candidate]
     return (len(found) == len(END) and {r["year"] for r in found} == set(END)
             and all(r["beats_return"] for r in found))
+
+
+def account(tables, year, name, result, names, reference):
+    start = {k: len(tables[k]) for k in ("closed", "trades")}
+    add_result(tables, year, name, result, names)
+    row = tables["summary"][-1]
+    trades = tables["trades"][start["trades"]:]
+    closed = tables["closed"][start["closed"]:]
+    exits = {(r["symbol"], r["trade_date"]): r for r in trades if r["side"] == "SELL"}
+    for sale in closed:
+        t = exits.pop((sale["symbol"], sale["exit_date"]))
+        sale.update(peak_close=t.get("peak_close"), low5=t.get("low5"),
+                    entry_aligned=t.get("entry_aligned"), exit_close=t.get("close_t"))
+    row.update(payoff_metrics(closed, row["net_pnl"]), **compare(reference or row, row))
+    opened = list(open_positions(result.daily, result.holdings, trades, result.dividends))
+    if (exits or len(opened) != row["end_positions"]
+            or sum((h["net_pnl"] for h in opened), ZERO) != row["open_pnl"]):
+        raise ValueError(f"{year} {name} 平仓、未平仓与账户净损益不一致。")
+    for k, records in (("open", opened), ("distribution", distribution(closed))):
+        tables[k].extend(dict(year=year, strategy=name, **r) for r in records)
+    return row
+
+
+def verify_controls(tables):
+    for name, expected in CONTROL_SHA.items():
+        stream = io.StringIO(newline="")
+        fields = ["year", "strategy", *PRIOR[name]]
+        writer = csv.DictWriter(stream, fields, lineterminator="\n", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(r for r in tables[name] if r["strategy"] in CONTROLS)
+        if hashlib.sha256(stream.getvalue().encode()).hexdigest() != expected:
+            raise ValueError(f"#21 或 #31 对照与原始 {name}.csv 不符。")
+
+
+def trace_leaders(year, leaders, results, names):
+    for name in RANKED:
+        held = {(h["date"], h["symbol"]) for h in results[name].holdings}
+        queued = Counter((o["signal_date"], o["symbol"]) for o in results[name].orders if o["side"] == "BUY")
+        for r in leaders:
+            if r["strategy"] != "strong_reclaim":
+                continue
+            key = r["date"], r["symbol"]
+            expected = int(r["qualified"] and key not in held)
+            if queued.pop(key, 0) != expected:
+                raise ValueError(f"{name} {key} 前五名与实际排队不符。")
+            yield {**r, "year": year, "strategy": name, "name": names[r["symbol"]],
+                   "held": int(key in held), "queued": expected}
+        if queued:
+            raise ValueError("存在榜外买单。")
+
+
+def build_tables(yearly):
+    tables = {k: [] for k in EXPORT}
+    for year, results, ranks, leaders in yearly:
+        names = {r["code"]: r["name"] for r in load_pool(ROOT / "inputs", year) if r["status"] == "success"}
+        sizes = Counter(r["date"] for r in ranks)
+        tables["ranks"].extend({k: r[k] for k in ("year", *EXPORT["ranks"])} for r in rank_evidence(year, ranks))
+        tables["leaders"].extend(trace_leaders(year, leaders, results, names))
+        reference = None
+        for name in NAMES:
+            for day in results[name].daily:
+                day["pool_size"] = sizes[day["date"]]
+            row = account(tables, year, name, results[name], names, reference)
+            if name == CONTROLS[0]:
+                reference = row
+            print(year, name, row["end_equity"], f"{row['wins']}/{row['closed']}",
+                  "回撤超过警戒线" if row["dd_warning"] else "", flush=True)
+    verify_controls(tables)
+    for name in PAYOFF:
+        print(name, "通过" if verdict(tables["summary"], name) else "未通过")
+    return tables
+
+
+def publish(output, tables, render=True):
+    write_html = None
+    if render:
+        from aquant.report.payoff_html import write_html
+    publish_legacy(output, tables, ROOT, EXTERNAL, EXPORT, write_html)
+
+
+def simulate(databases, fetch_missing):
+    yield from simulate_legacy(databases, fetch_missing, ROOT, NAMES)
+
+
+def main():
+    args, databases = study_args(__doc__, "reports/issue35")
+    publish(args.output_dir, build_tables(simulate(databases, args.fetch_missing)))
+
+
+if __name__ == "__main__":
+    main()

@@ -10,10 +10,11 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from aquant._issue33.study import ROOT
 from aquant.reclaim_chance import build_chance
 from aquant.reclaim_context import CONTEXT_SHA, build_context
 from aquant.reclaim_grid import CELLS, DETAIL, ORIGIN, prepare, scenarios
-from aquant.strength_study import END, EXPORT, INPUT_SHA, ROOT
+from aquant.strength_study import END, EXPORT, INPUT_SHA
 
 
 # #31 提交 1063f08 中只取反攻领先、保留原列原序。UTF-8 无 BOM，LF。

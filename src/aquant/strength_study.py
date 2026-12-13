@@ -1,17 +1,55 @@
-"""沿用 #31–#37 的组合汇总、成交配对、成本核算及全池名次导出。"""
+"""Issue #31 短线强信号轮动。使用与 #11、#19 完全相同的市场快照，并复核原单股账本。"""
 
+import argparse
+import csv
+import hashlib
+import io
+import shutil
 from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 
 from aquant.config import round_money
+from aquant.data.store import DataStore
+from aquant.engine.portfolio import Instrument, run_portfolio
+from aquant.models import BacktestConfig
 from aquant.payoff import ENTRY
-from aquant.strength import BASE_PRICE, STRENGTH_FIELDS, STRONG
+from aquant.rotation_study import INPUT_SHA as INPUT_SHA, ledger_digest, load_pool, read_market
+from aquant.runner import filter_bundle_window, run_single_backtest
+from aquant.strategies import get_strategy
+from aquant.strength import BASE_PRICE, STRENGTH_FIELDS, STRONG, build_panel
 
+# #37 的调用方沿用默认目录。更早的实验显式选择各自的冻结清单。
+ROOT = Path("docs/reports/issue37_refine")
+STRENGTH_ROOT = Path("docs/reports/issue31_strength")
 CASH = Decimal("1000000.00")
-# 旧轮次回归测试使用的两个年度，#39 另有独立的单期裁决。
+CONTROLS = ("ma_anchor_break", "rot_reclaim")
+NAMES = (*CONTROLS, *STRONG)
 END = {2025: date(2025, 12, 31), 2026: date(2026, 11, 30)}
+
+
+def load_instruments(year, db, fetch_missing=False, *, root=ROOT):
+    start, end = date(year, 1, 1), END[year]
+    store = DataStore(db)
+    pool = {}
+    for source in load_pool(root / "inputs", year):
+        if source["status"] != "success":
+            continue
+        code = source["code"]
+        bundle = read_market(store, source, start, end, fetch_missing)
+        baseline, _, _ = run_single_backtest(
+            bundle, code, start, end, get_strategy("ma_cross"), Decimal("100000.00"), 1, write_reports=False,
+        )
+        if ledger_digest(baseline) != source["ledger_sha256"]:
+            raise ValueError(f"{year} {code} 的单股基线与 #11 不符。")
+        bars, cal, actions = filter_bundle_window(bundle, start, end)
+        pool[code] = Instrument(BacktestConfig(code, start, end, CASH), bars, actions, bundle.security_info, cal)
+    print(f"{year} 年 {len(pool)} 份行情及单股基线账本摘要核对通过。", flush=True)
+    return pool
+
 
 ORDER_FIELDS = (
     "signal_date,trade_date,symbol,side,rank,signal_amount,trigger,reason,status,detail,"
@@ -63,6 +101,23 @@ def improves(base, candidate):
             and candidate["wins"] * base["closed"] > base["wins"] * candidate["closed"])
 
 
+# 对 #29 固定提交的九张表只保留两对照，列序与原始值完全不变，统一为 UTF-8 无 BOM、LF。
+CONTROL_SHA = {
+    "closed": "de85c2a9eaa99073afb192be2cae44d86f8ed473d5617259026c507f1e509cf3",
+    "daily": "b44123c7e8f4936fba88e56c89edbac0fc0a0d0faca99228631f9b724dceea62",
+    "dividends": "89362a05639b9afe85360653ae3aba654ea5c2039e804591cac1de022bb6a0c4",
+    "holdings": "6b40e80806b444ea256cd54fa864e76e0fe0a6f79c15f13f26cc222cdf9ab157",
+    "monthly": "fc673e103fda31653d7b112cbeafb8d8d1ac8315a107ac5dabfe0701f911d6ea",
+    "orders": "2022dae0c3d3150df62212bb4d5887315453dca4c582a35bfc8c57a8cad28331",
+    "squeezed": "ecae060244166e2d3f4c24dfc737be51ce5872289a01213939aeab658cc888b8",
+    "summary": "1872a682f2133a5a22cd724b1571ddb8bfd57f72309623a547ae1df605653f28",
+    "trades": "7f23097c5d1f0860eb259d424b79de775911d608d78abe3339e6748810ac30fb",
+}
+EXTERNAL = {
+    "portfolio21.csv": "7932a2b1a2f3b995c90b98c562b060baa726963711999341564e75c687182b52",
+    "rotation29.csv": "0205680f79acd9c3d0968f86733735ff27f9e491688f5de8e001b11baea30653",
+    "prior29.csv": "1a36c79e76d327e028683a72da896ee33e5e2a29a255e0abc00da00011cc4c59",
+}
 EXTRA = ("name raw_open slippage exit_type close_t c1 c2 ma5 ma20 prev_ma5 prev_ma20 prev_amount high20 "
          "avg_amount valid_window entry_aligned held_at_signal entry_cost_total dividend_income exit_proceeds_net").split()
 REFERENCE = {
@@ -277,3 +332,114 @@ def rank_evidence(year, ranks):
                 item["score_" + key] = r["close_t"] / r[base] - 1
                 item["rank_" + key] = r["rank_" + key]
             yield item
+
+
+def verify_controls(tables):
+    for name, fields in REFERENCE.items():
+        stream = io.StringIO(newline="")
+        w = csv.DictWriter(stream, ["year", "strategy", *fields], lineterminator="\n", extrasaction="ignore")
+        w.writeheader()
+        w.writerows(r for r in tables[name] if r["strategy"] in CONTROLS)
+        if hashlib.sha256(stream.getvalue().encode()).hexdigest() != CONTROL_SHA[name]:
+            raise ValueError(f"#21 或 #29 对照与原始 {name}.csv 不符。")
+
+
+def trace_leaders(year, leaders, results, names):
+    held = {(s, h["date"], h["symbol"]) for s in STRONG for h in results[s].holdings}
+    queued = Counter((s, o["signal_date"], o["symbol"]) for s in STRONG
+                     for o in results[s].orders if o["side"] == "BUY")
+    for r in leaders:
+        key = r["strategy"], r["date"], r["symbol"]
+        expected = int(r["qualified"] and key not in held)
+        if queued.pop(key, 0) != expected:
+            raise ValueError(f"{key} 前五名与决策不符。")
+        yield dict(year=year, **r, name=names[r["symbol"]], held=int(key in held), queued=expected)
+    if queued:
+        raise ValueError("出现未入榜的买单。")
+
+
+def build_tables(yearly):
+    tables = {k: [] for k in EXPORT}
+    for year, results, ranks, leaders in yearly:
+        names = {r["code"]: r["name"] for r in load_pool(STRENGTH_ROOT / "inputs", year) if r["status"] == "success"}
+        sizes = Counter(r["date"] for r in ranks)
+        tables["ranks"].extend(rank_evidence(year, ranks))
+        tables["leaders"].extend(trace_leaders(year, leaders, results, names))
+        for name in NAMES:
+            for day in results[name].daily:
+                day["pool_size"] = sizes[day["date"]]
+            row = add_result(tables, year, name, results[name], names)
+            print(year, name, row["end_equity"], f"{row['wins']}/{row['closed']}", flush=True)
+    verify_controls(tables)
+    for name in STRONG:
+        print(name, "通过" if verdict(tables["summary"], name) else "未通过")
+    return tables
+
+
+def publish_legacy(output, tables, root, external, schema, write_html):
+    """只在历史报告导出时投影到当轮列，保留计算账本供后续研究使用。"""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    inputs = root / "inputs"
+    for name, digest in external.items():
+        if hashlib.sha256((inputs / name).read_text(encoding="utf-8-sig").encode()).hexdigest() != digest:
+            raise ValueError(f"原始对照数据有变动 {name}")
+    with TemporaryDirectory(dir=output) as tmp:
+        stage = Path(tmp)
+        (stage / "inputs").mkdir()
+        for name in [*(f"{year}.csv" for year in END), *external]:
+            shutil.copyfile(inputs / name, stage / "inputs" / name)
+        for name, fields in schema.items():
+            with (stage / f"{name}.csv").open("w", encoding="utf-8-sig", newline="") as f:
+                keys = ["year"] if name == "ranks" else ["year", "strategy"]
+                writer = csv.DictWriter(f, keys + fields, lineterminator="\n", extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(tables[name])
+        if write_html is not None:
+            write_html(stage)
+        if (output / "inputs").resolve() != inputs.resolve():
+            (output / "inputs").mkdir(exist_ok=True)
+            for path in (stage / "inputs").iterdir():
+                path.replace(output / "inputs" / path.name)
+        for path in stage.iterdir():
+            if path.is_file():
+                path.replace(output / path.name)
+
+
+def simulate_legacy(databases, fetch_missing, root, strategies):
+    for year in END:
+        pool = load_instruments(year, databases[year], fetch_missing, root=root)
+        ranks, leaders = build_panel(pool)
+        runs = {name: run_portfolio(pool, name, CASH, *allocation(name), leaders=leaders) for name in strategies}
+        yield year, runs, ranks, leaders
+
+
+def study_args(description, default_dir):
+    parser = argparse.ArgumentParser(description=description)
+    for year in END:
+        parser.add_argument(f"--db-{year}", type=Path, default=Path(f"data/{year}.duckdb"))
+    parser.add_argument("--output-dir", type=Path, default=Path(default_dir))
+    parser.add_argument("--fetch-missing", action="store_true", help="允许用免费源补取缺失行情，仍必须通过冻结摘要校验")
+    args = parser.parse_args()
+    databases = {year: getattr(args, f"db_{year}") for year in END}
+    return args, databases
+
+
+def publish(output, tables, render=True):
+    write_html = None
+    if render:
+        from aquant.report.strength_html import write_html
+    publish_legacy(output, tables, STRENGTH_ROOT, EXTERNAL, EXPORT, write_html)
+
+
+def simulate(databases, fetch_missing):
+    yield from simulate_legacy(databases, fetch_missing, STRENGTH_ROOT, NAMES)
+
+
+def main():
+    args, databases = study_args(__doc__, "reports/issue31")
+    publish(args.output_dir, build_tables(simulate(databases, args.fetch_missing)))
+
+
+if __name__ == "__main__":
+    main()

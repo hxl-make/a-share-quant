@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from aquant.engine.ledger import DailyLedgerEngine
 from aquant.strategies import Strategy
 from aquant.strategies.behavior import observe
-from aquant.strength_study import END, EXTERNAL, ROOT, load_instruments
+from aquant.strength_study import END, EXTERNAL, STRENGTH_ROOT, load_instruments
 
 
 # #29 提交 7be94ae7a23cf48918e5cdf3d9c0f76046a3cfd2。忽略 BOM 和 Git 行尾转换。
@@ -59,7 +59,7 @@ class PriorObserver(Strategy):
 
 def features(year, db):
     observer = PriorObserver()
-    for x in load_instruments(year, db).values():
+    for x in load_instruments(year, db, root=STRENGTH_ROOT).values():
         DailyLedgerEngine().run(x.config, observer, x.bars, x.corp_actions, x.security_info, x.trading_calendar)
     # 排名分母包含未买入的有效股票，价格和因子仅使用信号日当时可见的信息。
     for day in observer.days.values():
@@ -123,7 +123,7 @@ def main():
     writer.writeheader()
     writer.writerows(rows)
     digest = hashlib.sha256(data.getvalue().encode()).hexdigest()
-    original = ROOT / "inputs" / "prior29.csv"
+    original = STRENGTH_ROOT / "inputs" / "prior29.csv"
     if digest != EXTERNAL[original.name] or data.getvalue() != original.read_text(encoding="utf-8-sig"):
         raise ValueError(f"重建结果与 #31 冻结输入不符，SHA-256 为 {digest}。")
     output = Path("reports/issue31_prior.csv")
