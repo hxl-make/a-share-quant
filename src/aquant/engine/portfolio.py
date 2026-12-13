@@ -10,7 +10,7 @@ from aquant.engine.ledger import DailyLedgerEngine, Mark, Opening, ZERO
 from aquant.models import BacktestConfig, CorporateAction, DailyBar, OrderIntent, SecurityInfo, Side
 from aquant.strategies import Strategy, get_strategy
 from aquant.strategies.behavior import golden_at_close, observe, trigger_for
-from aquant.strategies.rotation import ROTATIONS
+from aquant.strategies.rotation import ExitRules, ROTATIONS
 from aquant.strength import STRONG, StrongRotation
 
 
@@ -42,8 +42,8 @@ class Signal:
 class _Allocation(Strategy):
     """仅改买入预算，信号完全来自原策略。保存 T 收盘的排序依据供次日和期末使用。"""
 
-    def __init__(self, name, weight, leaders):
-        self.strategy = StrongRotation(name, leaders) if name in STRONG else get_strategy(name)
+    def __init__(self, name, weight, leaders, top, exits):
+        self.strategy = StrongRotation(name, leaders, top, exits) if name in STRONG else get_strategy(name)
         self.name = name
         self.weight = weight
         self.last: Signal | None = None
@@ -136,7 +136,8 @@ def _execute(today, streams, openings, strategies, cash, limit):
 
 
 def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
-                  initial_cash=Decimal("1000000.00"), limit=None, weight=None, *, leaders=None):
+                  initial_cash=Decimal("1000000.00"), limit=None, weight=None, *, leaders=None,
+                  top=5, exits=ExitRules()):
     if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS, *STRONG):
         raise ValueError("组合只允许登记的策略。")
     if name in STRONG and leaders is None:
@@ -146,12 +147,12 @@ def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
     if weight is None:
         weight = Decimal("0.20" if name in STRONG else "0.10")
     selected = {(r["date"], r["symbol"]): r for r in leaders or ()
-                if r["strategy"] == name and r["qualified"] and 1 <= r["pool_rank"] <= 5}
+                if r["strategy"] == name and r["qualified"] and 1 <= r["pool_rank"] <= top}
     if not instruments or limit < 1 or not ZERO < weight <= 1 or initial_cash <= ZERO:
         raise ValueError("组合需要股票、正本金、有效持仓上限及预算。")
     result = PortfolioResult()
     symbols = sorted(instruments)
-    strategies = {s: _Allocation(name, weight, selected) for s in symbols}
+    strategies = {s: _Allocation(name, weight, selected, top, exits) for s in symbols}
     streams, actions = {}, {}
     cash = peak = initial_cash = round_money(initial_cash)
     for s in symbols:

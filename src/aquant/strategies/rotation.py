@@ -1,5 +1,6 @@
 """#29 事前登记的三个独立买点。所有候选共享按收盘判断的短线退出。"""
 
+from dataclasses import dataclass
 from decimal import Decimal
 
 from aquant.models import OrderIntent, Side
@@ -12,14 +13,23 @@ WEIGHT = Decimal("0.10")
 ROTATIONS = ("rot_break", "rot_dip", "rot_reclaim")
 
 
+@dataclass(frozen=True)
+class ExitRules:
+    days: int = 3
+    loss: int = 3
+    profit: int = 5
+
+
 class _Rotation(Strategy):
-    def __init__(self):
+    def __init__(self, exits=ExitRules()):
+        self.exits = exits
         self.evidence = {}
         self.exit_type = ""
 
     def params(self):
         return dict(candidate=self.name, registration=7659594692, position_weight=str(WEIGHT),
-                    loss="0.03", profit="0.05", holding_limit=3)
+                    loss=str(Decimal(self.exits.loss) / 100), profit=str(Decimal(self.exits.profit) / 100),
+                    holding_limit=self.exits.days)
 
     def on_close(self, view, portfolio):
         self.evidence = {}
@@ -37,14 +47,15 @@ class _Rotation(Strategy):
         if portfolio.has_position:
             if entry is None or entry <= 0:
                 raise ValueError("缺少可比入场价")
-            if p.close_t <= Decimal("0.97") * entry:
-                self.exit_type, why = "stop", "止损，收盘不高于成本的 97%"
-            elif p.close_t >= Decimal("1.05") * entry:
-                self.exit_type, why = "take", "止盈，收盘不低于成本的 105%"
+            low, high = 100 - self.exits.loss, 100 + self.exits.profit
+            if p.close_t <= (Decimal(low) / 100) * entry:
+                self.exit_type, why = "stop", f"止损，收盘不高于成本的 {low}%"
+            elif p.close_t >= (Decimal(high) / 100) * entry:
+                self.exit_type, why = "take", f"止盈，收盘不低于成本的 {high}%"
             elif p.close_t < p.c1 and p.close_t < ma5:
                 self.exit_type, why = "weak", f"走弱，低于昨收 {p.c1:.4f} 和 MA5 {ma5:.4f}"
-            elif days >= 3:
-                self.exit_type, why = "timeout", "到期，已持有 3 个交易日"
+            elif days >= self.exits.days:
+                self.exit_type, why = "timeout", f"到期，已持有 {self.exits.days} 个交易日"
             else:
                 return []
             order = OrderIntent(symbol=view.symbol, signal_date=view.as_of, side=Side.SELL, sell_all=True,
