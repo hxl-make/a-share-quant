@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_FLOOR
 from typing import Optional, Sequence
@@ -59,6 +60,33 @@ ONE = Decimal("1")
 ZERO = Decimal("0.00")
 
 
+@dataclass(frozen=True)
+class Opening:
+    """组合在所有证券处理完权益事件后统一分配现金。此时尚未检查开盘价。"""
+
+    day: date
+    paid: Decimal
+    has_position: bool
+    orders: tuple[OrderIntent, ...]
+    new_dividends: tuple[DividendEventRecord, ...]
+
+
+@dataclass(frozen=True)
+class Mark:
+    """单票撮合的结果。现金是本单后的余额，收盘权益须由组合统一计算。"""
+
+    cash: Decimal
+    receivable: Decimal
+    shares: int
+    sellable: int
+    close: Decimal
+    market_value: Decimal
+    suspended: bool
+    trade: TradeRecord | None
+    rejection: RejectRecord | None
+    closed: ClosedTradeRecord | None
+
+
 class DailyLedgerEngine(BacktestEngine):
     """单标的沪深主板确定性日线撮合账本。"""
 
@@ -71,8 +99,30 @@ class DailyLedgerEngine(BacktestEngine):
         security_info: Optional[SecurityInfo] = None,
         trading_calendar: Optional[Sequence[date]] = None,
     ) -> BacktestResult:
+        replay = self.sessions(config, strategy, bars, corp_actions, security_info, trading_calendar, pooled=False)
+        try:
+            next(replay)
+        except StopIteration as done:
+            return done.value
+        raise RuntimeError("单股回测不应等待组合调度。")
+
+    def sessions(
+        self,
+        config: BacktestConfig,
+        strategy: Strategy,
+        bars: Sequence[DailyBar],
+        corp_actions: Sequence[CorporateAction] = (),
+        security_info: Optional[SecurityInfo] = None,
+        trading_calendar: Optional[Sequence[date]] = None,
+        *,
+        pooled: bool = True,
+    ):
+        """共享同一套撮合与持仓逻辑。组合模式每天暂停两次。
+
+        Opening 接收 (实时现金, 是否执行)，Mark 接收 (终现金, 总应收, 总权益)。
+        证券之间只共用资金，每只股票的批次、应收、连续价格与退出意图独立。
+        """
         symbol = normalize_symbol(config.symbol)
-        strategy.validate_backtest(symbol, config.start_date)
         validate_v01_security_scope(symbol, security_info=security_info)
         exchange = symbol.split(".")[1]
 
@@ -134,6 +184,10 @@ class DailyLedgerEngine(BacktestEngine):
 
         for idx, bar in enumerate(timeline):
             today = bar.trade_date
+            if pooled:
+                # 仅累加当天到账的分红。撮合开始前由调度器注入实时可用余额。
+                cash = ZERO
+                dividend_start = len(dividends)
             prev_bar = timeline[idx - 1] if idx > 0 else None
             next_trading_date = (
                 timeline[idx + 1].trade_date if idx + 1 < len(timeline) else today + timedelta(days=1)
@@ -304,6 +358,12 @@ class DailyLedgerEngine(BacktestEngine):
                 orders_to_run.append(intent)
             orders_to_run.sort(key=lambda o: 0 if o.side == Side.SELL else 1)
             pending_day_intents = []
+            if pooled:
+                cash, execute = yield Opening(
+                    today, cash, bool(lots), tuple(orders_to_run), tuple(dividends[dividend_start:])
+                )
+                if not execute:
+                    orders_to_run = []
 
             if orders_to_run:
                 limit_down, limit_up = compute_price_limits(
@@ -536,21 +596,30 @@ class DailyLedgerEngine(BacktestEngine):
             total_shares = sum(lot.shares for lot in lots)
             sellable_shares = sum(lot.shares for lot in lots if lot.unlock_date <= today)
             market_value = round_money(Decimal(total_shares) * mark_close)
-            equity = round_money(cash + receivable_dividend + market_value)
-
-            daily_equity.append(
-                DailyEquityRecord(
-                    trade_date=today,
-                    cash=cash,
-                    receivable_dividend=receivable_dividend,
-                    market_value=market_value,
-                    equity=equity,
-                    shares_total=total_shares,
-                    shares_sellable=sellable_shares,
-                    close_price=mark_close,
-                    is_suspended=bar.is_suspended,
+            if pooled:
+                cash, account_receivable, equity = yield Mark(
+                    cash, receivable_dividend, total_shares, sellable_shares, mark_close,
+                    market_value, bar.is_suspended,
+                    trades[-1] if trades and trades[-1].trade_date == today else None,
+                    rejections[-1] if rejections and rejections[-1].trade_date == today else None,
+                    closed_trades[-1] if closed_trades and closed_trades[-1].exit_date == today else None,
                 )
-            )
+            else:
+                account_receivable = receivable_dividend
+                equity = round_money(cash + receivable_dividend + market_value)
+                daily_equity.append(
+                    DailyEquityRecord(
+                        trade_date=today,
+                        cash=cash,
+                        receivable_dividend=receivable_dividend,
+                        market_value=market_value,
+                        equity=equity,
+                        shares_total=total_shares,
+                        shares_sellable=sellable_shares,
+                        close_price=mark_close,
+                        is_suspended=bar.is_suspended,
+                    )
+                )
             close_shares_by_date[today] = total_shares
             if total_shares > 0:
                 holding_trading_days += 1
@@ -587,7 +656,7 @@ class DailyLedgerEngine(BacktestEngine):
             portfolio_view = PortfolioView(
                 trade_date=today,
                 cash=cash,
-                receivable_dividend=receivable_dividend,
+                receivable_dividend=account_receivable,
                 equity=equity,
                 shares_total=total_shares,
                 shares_sellable=sellable_shares,
@@ -606,6 +675,8 @@ class DailyLedgerEngine(BacktestEngine):
                 else:
                     pending_day_intents.append(intent)
 
+        if pooled:
+            return
         final_shares = sum(lot.shares for lot in lots)
         final_equity = daily_equity[-1].equity if daily_equity else cash
 
