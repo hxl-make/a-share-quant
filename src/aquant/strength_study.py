@@ -1,4 +1,4 @@
-"""复用 #31 的样本校验、单股基线和组合统计，供 #33 从冻结行情重算。"""
+"""#31 的日线输入、原策略比较和成本核算。供 #35 复用，原对照的计算口径不变。"""
 
 import csv
 import hashlib
@@ -17,8 +17,9 @@ from aquant.runner import filter_bundle_window, run_single_backtest
 from aquant.strategies import get_strategy
 from aquant.strength import BASE_PRICE, STRENGTH_FIELDS, STRONG
 from aquant.config import round_money
+from aquant.payoff import ENTRY
 
-ROOT = Path("docs/reports/issue33_reclaim")
+ROOT = Path("docs/reports/issue35_payoff")
 CASH = Decimal("1000000.00")
 END = {2025: date(2025, 12, 31), 2026: date(2026, 11, 30)}
 COUNTS = {2025: {"success": 351}, 2026: {"success": 242, "skipped": 55, "failed": 3}}
@@ -189,7 +190,7 @@ ZERO = Decimal("0.00")
 
 
 def allocation(strategy):
-    return (5, Decimal("0.20")) if strategy in STRONG else (10, Decimal("0.10"))
+    return (5, Decimal("0.20")) if ENTRY.get(strategy, strategy) in STRONG else (10, Decimal("0.10"))
 
 
 def paired_cost(basis, order):
@@ -312,18 +313,17 @@ def exposure(strategy, daily, closed):
                 mean_cost_rate=mean("cost_rate"), mean_gross_rate=mean("gross_rate"))
 
 
-def add_result(tables, year, strategy, result, names, days_limit=3):
+def add_result(tables, year, strategy, result, names):
     orders = result.orders
     for order in orders:
         order["name"] = names[order["symbol"]]
     trades = [o for o in orders if o["status"] == "filled"]
     squeezed = [o for o in orders if o["status"] == "squeezed"]
     closed = match_positions(result.daily, result.holdings, trades, names)
-    if strategy in (*STRONG, 'rot_reclaim') and any(r["hold_days"] - r["delay_days"] > days_limit for r in closed):
+    if strategy in (*STRONG, 'rot_reclaim') and any(r["hold_days"] - r["delay_days"] > 3 for r in closed):
         raise ValueError("发现未按期发出退出意图的交易。")
     summary = summarize(result, len(names), trades, squeezed)
     summary.update(metrics(summary, result.daily, trades, closed))
-    summary["overdue"] = sum(r["hold_days"] > days_limit for r in closed)
     summary.update(exposure(strategy, result.daily, closed))
     month = list(monthly_rows(result.daily, trades))
     rows = dict(vars(result), trades=trades, squeezed=squeezed, closed=closed, monthly=month, summary=[summary])

@@ -8,9 +8,10 @@ from decimal import Decimal
 from aquant.config import round_money
 from aquant.engine.ledger import DailyLedgerEngine, Mark, Opening, ZERO
 from aquant.models import BacktestConfig, CorporateAction, DailyBar, OrderIntent, SecurityInfo, Side
+from aquant.payoff import ENTRY, PAYOFF, exit_signal
 from aquant.strategies import Strategy, get_strategy
 from aquant.strategies.behavior import golden_at_close, observe, trigger_for
-from aquant.strategies.rotation import ExitRules, ROTATIONS
+from aquant.strategies.rotation import ROTATIONS
 from aquant.strength import STRONG, StrongRotation
 
 
@@ -40,19 +41,32 @@ class Signal:
 
 
 class _Allocation(Strategy):
-    """仅改买入预算，信号完全来自原策略。保存 T 收盘的排序依据供次日和期末使用。"""
+    """原策略提供入场。#35 候选只替换退出。保存 T 收盘排序和信号证据。"""
 
-    def __init__(self, name, weight, leaders, top, exits):
-        self.strategy = StrongRotation(name, leaders, top, exits) if name in STRONG else get_strategy(name)
+    def __init__(self, name, weight, leaders):
+        self.source = ENTRY.get(name, name)
+        self.strategy = (StrongRotation(self.source, leaders) if self.source in STRONG
+                         else get_strategy(self.source))
         self.name = name
         self.weight = weight
         self.last: Signal | None = None
+        self.exit_basis = {}
 
     def params(self):
         return {**self.strategy.params(), "position_weight": str(self.weight)}
 
     def on_close(self, view, portfolio):
-        orders = self.strategy.on_close(view, portfolio)
+        if self.name in PAYOFF and portfolio.has_position:
+            prices = view.aligned_closes
+            self.exit_basis = dict(entry_aligned=portfolio.entry_price_aligned,
+                                   peak_close=max(prices[-portfolio.holding_trading_days:]),
+                                   low5=min(prices[-6:-1]))
+            # 买入初期的低点可能来自入场前或排名预热期，持仓序列本身不能还原。
+            self.exit_basis.update({f"prior{i}": prices[-1-i] for i in range(1, 6)})
+            orders, evidence = exit_signal(self.name, view, portfolio)
+        else:
+            orders = self.strategy.on_close(view, portfolio)
+            evidence = getattr(self.strategy, "evidence", {})
         if not orders:
             return []
         order, = orders
@@ -60,12 +74,12 @@ class _Allocation(Strategy):
         if order.side == Side.BUY:
             if portfolio.has_position:
                 raise ValueError("组合不支持加仓。")
-            trigger = (self.name.removeprefix("rot_") if self.name in (*ROTATIONS, *STRONG)
-                       else trigger_for(self.name, observe(view), golden_at_close(view)))
+            trigger = (self.name.removeprefix("rot_") if self.source in (*ROTATIONS, *STRONG)
+                       else trigger_for(self.source, observe(view), golden_at_close(view)))
             reason = order.reason.split("，首次预算")[0] + f"，组合预算 {self.weight:.2%}"
             order = replace(order, target_weight=self.weight, reason=reason)
         # 次日拒卖时仍需追溯原信号，不能用重试日的新行情替换证据。
-        self.last = Signal(order, view.current_bar.amount, trigger, dict(getattr(self.strategy, "evidence", {})))
+        self.last = Signal(order, view.current_bar.amount, trigger, dict(evidence))
         return [order]
 
 
@@ -136,23 +150,23 @@ def _execute(today, streams, openings, strategies, cash, limit):
 
 
 def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
-                  initial_cash=Decimal("1000000.00"), limit=None, weight=None, *, leaders=None,
-                  top=5, exits=ExitRules()):
-    if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS, *STRONG):
+                  initial_cash=Decimal("1000000.00"), limit=None, weight=None, *, leaders=None):
+    if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS, *STRONG, *PAYOFF):
         raise ValueError("组合只允许登记的策略。")
-    if name in STRONG and leaders is None:
+    source = ENTRY.get(name, name)
+    if source in STRONG and leaders is None:
         raise ValueError("强信号组合需要每日全池排名。")
     if limit is None:
-        limit = 5 if name in STRONG else 10
+        limit = 5 if source in STRONG else 10
     if weight is None:
-        weight = Decimal("0.20" if name in STRONG else "0.10")
+        weight = Decimal("0.20" if source in STRONG else "0.10")
     selected = {(r["date"], r["symbol"]): r for r in leaders or ()
-                if r["strategy"] == name and r["qualified"] and 1 <= r["pool_rank"] <= top}
+                if r["strategy"] == source and r["qualified"] and 1 <= r["pool_rank"] <= 5}
     if not instruments or limit < 1 or not ZERO < weight <= 1 or initial_cash <= ZERO:
         raise ValueError("组合需要股票、正本金、有效持仓上限及预算。")
     result = PortfolioResult()
     symbols = sorted(instruments)
-    strategies = {s: _Allocation(name, weight, selected, top, exits) for s in symbols}
+    strategies = {s: _Allocation(name, weight, selected) for s in symbols}
     streams, actions = {}, {}
     cash = peak = initial_cash = round_money(initial_cash)
     for s in symbols:
@@ -187,6 +201,7 @@ def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
         if (equity <= ZERO or len(held) > limit or reserved != previous_reserved + entitled - paid):
             raise ValueError(f"{today} 组合权益、持仓或股息不平。")
         previous_reserved = reserved
+        first_holding = len(result.holdings)
         for s in held:
             m = marks[s]
             result.holdings.append(dict(date=today, symbol=s, shares=m.shares, sellable=m.sellable,
@@ -206,6 +221,8 @@ def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
                 openings[s] = stream.send((cash, reserved, equity))
             except StopIteration:
                 pass
+        for row in result.holdings[first_holding:]:
+            row.update(strategies[row["symbol"]].exit_basis)
         if openings and len(openings) != len(symbols):
             raise ValueError("组合各股的交易日历结束日期不一致。")
 
