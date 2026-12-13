@@ -1,3 +1,6 @@
 *.bat text eol=crlf
 *.py text eol=lf
 *.md text eol=lf
+docs/reports/issue41_years/** text eol=lf
+docs/issue41_sources/** text eol=lf
+docs/reports/issue43_duo/** text eol=lf
