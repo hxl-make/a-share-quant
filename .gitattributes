@@ -4,3 +4,6 @@
 docs/reports/issue21_portfolio/*.csv text eol=lf
 docs/reports/issue21_portfolio/*.html text eol=lf
 docs/reports/issue21_portfolio/inputs/*.csv text eol=lf
+docs/reports/issue23_winrate/*.csv text eol=lf
+docs/reports/issue23_winrate/*.html text eol=lf
+docs/reports/issue23_winrate/inputs/*.csv text eol=lf
