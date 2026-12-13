@@ -33,7 +33,7 @@ FIELDS = {
 }
 
 
-def summarize(result, symbols, trades, squeezed):
+def summarize(result, symbols, trades, squeezed, capital=CASH):
     daily = result.daily
     counts = Counter((o["side"], o["status"]) for o in result.orders)
     closed = [t for t in trades if t["side"] == "SELL"]
@@ -42,7 +42,7 @@ def summarize(result, symbols, trades, squeezed):
     wins = sum(p > 0 for p in pnls)
     final = daily[-1]
     return dict(
-        symbols=symbols, days=len(daily), initial_cash=CASH, end_equity=final["equity"],
+        symbols=symbols, days=len(daily), initial_cash=capital, end_equity=final["equity"],
         net_return=final["nav"] - 1, max_drawdown=min(d["drawdown"] for d in daily),
         win_rate=Decimal(wins) / len(closed) if closed else None, wins=wins, closed=len(closed),
         trades=len(trades), buys=counts["BUY", "filled"], sells=len(closed),
@@ -176,9 +176,9 @@ def turnover(trades, daily):
     return sum((t["amount"] for t in trades), ZERO) / 2 / (sum(d["equity"] for d in daily) / len(daily))
 
 
-def monthly_rows(daily, trades):
+def monthly_rows(daily, trades, capital=CASH):
     """按自然月对齐权益和实付成本，无交易的月份也保留。"""
-    previous = CASH
+    previous = capital
     for month in dict.fromkeys(d["date"].strftime("%Y-%m") for d in daily):
         days = [d for d in daily if str(d["date"])[:7] == month]
         fills = [t for t in trades if str(t["trade_date"])[:7] == month]
@@ -198,11 +198,12 @@ def metrics(summary, daily, trades, closed):
     costs = sum(by_fee.values(), ZERO)
     if summary["fees"] != costs - by_fee["slippage"]:
         raise ValueError("显性费用分项不平。")
-    net = summary["end_equity"] - CASH
+    capital = summary.get("initial_cash", CASH)
+    net = summary["end_equity"] - capital
     gross = net + costs
     buys = [r for r in trades if r["side"] == "BUY"]
-    return dict(**by_fee, net_pnl=net, gross_pnl=gross, gross_return=gross / CASH,
-                costs=costs, cost_ratio=costs / CASH, fee_share=summary["fees"] / gross if gross > 0 else None,
+    return dict(**by_fee, net_pnl=net, gross_pnl=gross, gross_return=gross / capital,
+                costs=costs, cost_ratio=costs / capital, fee_share=summary["fees"] / gross if gross > 0 else None,
                 cost_share=costs / gross if gross > 0 else None, turnover=turnover(trades, daily),
                 avg_hold=Decimal(sum(duration)) / len(duration) if duration else None,
                 median_hold=median(duration) if duration else None, max_hold=max(duration, default=None),
@@ -228,7 +229,7 @@ def exposure(strategy, daily, closed):
                 mean_cost_rate=mean("cost_rate"), mean_gross_rate=mean("gross_rate"))
 
 
-def add_result(tables, year, strategy, result, names):
+def add_result(tables, year, strategy, result, names, capital=CASH):
     orders = result.orders
     for order in orders:
         order["name"] = names[order["symbol"]]
@@ -237,10 +238,10 @@ def add_result(tables, year, strategy, result, names):
     closed = match_positions(result.daily, result.holdings, trades, names)
     if strategy in (*STRONG, 'rot_reclaim') and any(r["hold_days"] - r["delay_days"] > 3 for r in closed):
         raise ValueError("发现未按期发出退出意图的交易。")
-    summary = summarize(result, len(names), trades, squeezed)
+    summary = summarize(result, len(names), trades, squeezed, capital)
     summary.update(metrics(summary, result.daily, trades, closed))
     summary.update(exposure(strategy, result.daily, closed))
-    month = list(monthly_rows(result.daily, trades))
+    month = list(monthly_rows(result.daily, trades, capital))
     rows = dict(vars(result), trades=trades, squeezed=squeezed, closed=closed, monthly=month, summary=[summary])
     for key, group in rows.items():
         tables[key].extend(dict(year=year, strategy=strategy, **r) for r in group)
