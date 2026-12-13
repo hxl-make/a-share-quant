@@ -66,6 +66,15 @@ def test_missing_a_whole_strategy_is_incomplete(rows):
         aggregate([r for r in rows if r["strategy"] != "ma_anchor_break"])
 
 
+@pytest.mark.parametrize("field,value", [
+    ("initial_cash", "999999.99"), ("end_equity", "1120000.01"), ("net_return", ".12000001"),
+])
+def test_account_mismatch_of_even_one_cent_is_rejected(rows, field, value):
+    rows[0][field] = value
+    with pytest.raises(ValueError):
+        aggregate(rows)
+
+
 @pytest.mark.parametrize("year,as_of", [
     (2023, "2022-12-12"), (2024, "2023-12-25"),
     (2025, "2024-12-30"), (2026, "2025-12-29"),
