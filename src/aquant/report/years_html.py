@@ -1,8 +1,8 @@
-"""#41 四年三组独立账户。仅用冻结 CSV 生成本地可打开的交互报告。"""
+"""#41 每组从 10 万元开始，跨年延续账户。仅用冻结 CSV 生成本地可打开的交互报告。"""
 
 import csv
 import json
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 NAMES = {"ma_cross": "均线金叉", "ma_anchor_break": "前高突破", "c_weight": "E 名次预算"}
@@ -14,69 +14,81 @@ def _read(path):
         return list(csv.DictReader(f))
 
 
-def _check_total(data, aggregates):
-    if len(aggregates) != 3 or {r["strategy"] for r in aggregates} != NAMES.keys():
-        raise ValueError("四期汇总缺少策略或有重复。")
-    for r in aggregates:
-        rows = [data[year]["summary"][r["strategy"]] for year in PERIODS]
-        pnl = sum(Decimal(t["net_pnl"]) for t in rows)
-        if (int(r["periods"]) != len(rows) or int(r["positive_periods"]) != sum(Decimal(t["net_pnl"]) > 0 for t in rows)
-                or Decimal(r["total_capital"]) != 4000000 or Decimal(r["total_pnl"]) != pnl
-                or Decimal(r["total_end_equity"]) - 4000000 != pnl or Decimal(r["mean_return"]) * 4000000 != pnl
-                or Decimal(r["sum_return"]) * 1000000 != pnl):
-            raise ValueError("累计与年度独立本金口径不一致。")
-
-
 def _groups(folder):
     records = _read(folder / "summary.csv")
-    if len(records) != len(PERIODS) * len(NAMES):
-        raise ValueError("须有四期共十二个独立账户。")
-    data = {}
-    for y, days in PERIODS.items():
-        inputs = _read(folder / "inputs" / f"{y}.csv")
+    annual = _read(folder / "annual.csv")
+    if (len(records) != len(NAMES) or {r["strategy"] for r in records} != NAMES.keys()
+            or len(annual) != len(PERIODS) * len(NAMES)):
+        raise ValueError("三组连续账户或年度切片数量不符。")
+    data = dict(summary={r["strategy"]: r for r in records}, inputs=[])
+    periods = {}
+    equity = dict.fromkeys(NAMES, Decimal("100000"))
+    symbols = set()
+    scans = 0
+    for year, days in PERIODS.items():
+        inputs = _read(folder / "inputs" / f"{year}.csv")
         if (len(inputs) != 300 or len({r["code"] for r in inputs}) != 300
                 or any(r["status"] not in {"success", "skipped", "failed"} for r in inputs)):
-            raise ValueError(f"{y} 年成分计数或样本状态不符。")
-        summary = {r["strategy"]: r for r in records if r["year"] == y}
-        if summary.keys() != NAMES.keys():
-            raise ValueError(f"{y} 年账户不完整。")
-        success = sum(r["status"] == "success" for r in inputs)
-        for r in summary.values():
-            if (int(r["symbols"]) != success or int(r["days"]) != days or Decimal(r["initial_cash"]) != 1000000
-                    or Decimal(r["closed_pnl"]) + Decimal(r["open_pnl"]) != Decimal(r["net_pnl"])):
-                raise ValueError(f"{y} 年样本数、本金或组合损益不符。")
-        data[y] = dict(summary=summary, inputs=inputs)
-    return data
+            raise ValueError(f"{year} 年成分计数或样本状态不符。")
+        data["inputs"].extend(dict(year=year, **r) for r in inputs)
+        accepted = {r["code"] for r in inputs if r["status"] == "success"}
+        symbols.update(accepted)
+        scans += len(accepted) * days
+        periods[year] = {r["strategy"]: r for r in annual if r["year"] == year}
+        if periods[year].keys() != NAMES.keys():
+            raise ValueError(f"{year} 年账户不完整。")
+        for name, row in periods[year].items():
+            if (int(row["symbols"]) != len(accepted) or int(row["days"]) != days
+                    or Decimal(row["initial_cash"]) != equity[name]
+                    or Decimal(row["end_equity"]) - equity[name] != Decimal(row["net_pnl"])):
+                raise ValueError(f"{year} 年样本数或跨年损益衔接不符。")
+            equity[name] = Decimal(row["end_equity"])
+    for name, row in data["summary"].items():
+        if (row["year"] != "all" or int(row["symbols"]) != len(symbols) or int(row["scanned"]) != scans
+                or int(row["days"]) != sum(PERIODS.values()) or Decimal(row["initial_cash"]) != 100000
+                or Decimal(row["end_equity"]) != equity[name] or equity[name] - 100000 != Decimal(row["net_pnl"])
+                or Decimal(row["closed_pnl"]) + Decimal(row["open_pnl"]) != Decimal(row["net_pnl"])):
+            raise ValueError(f"{name} 的全期权益、样本或损益与年度切片不符。")
+    return data, periods
 
 
 def write_html(folder: Path):
     folder = Path(folder)
-    data = _groups(folder)
-    totals, legacy = _read(folder / "aggregate.csv"), _read(folder / "legacy.csv")
-    _check_total(data, totals)
+    data, periods = _groups(folder)
+    legacy = _read(folder / "legacy.csv")
     if len(legacy) != 6 or {(r["year"], r["strategy"]) for r in legacy} != {
         (y, k) for y in ("2025", "2026") for k in NAMES
     }:
         raise ValueError("2025、2026 旧口径对照行数或策略不符。")
-    # 订单按状态拆为成交、挤出、拒单、末日信号。只嵌入页面查询需要的列。
+    # 订单只嵌入页面查询所需列，按成交日费率四舍五入到分后比较佣金下限。
     for kind in ("daily", "holdings", "orders", "dividends", "closed", "monthly", "leaders", "open", "distribution"):
         with (folder / f"{kind}.csv").open(encoding="utf-8-sig", newline="") as f:
             reader = csv.reader(f)
             fields = next(reader)
             if fields[:2] != ["year", "strategy"]:
                 raise ValueError(f"{kind} 表头不符合预期。")
-            selected = list(range(1, len(fields)))
+            selected = list(range(len(fields)))
             if kind == "orders":
                 selected = [i for i in selected if i <= fields.index("slippage")
                             or fields[i] in ("strength", "pool_rank", "pool_size", "up5", "exit_type",
                                              "held_at_signal", "target_weight", "entry_aligned", "peak_close", "low5", "close_t")]
-            for group in data.values():
-                group[kind] = [[fields[i] for i in selected]]
+                status, amount = fields.index("status"), fields.index("amount")
+            header = [fields[i] for i in selected]
+            if kind == "orders":
+                header.append("min_extra")
+            data[kind] = [header]
             for row in reader:
-                if row[0] not in data or row[1] not in NAMES:
+                if (row[0] not in ({"all"} if kind == "distribution" else PERIODS) or row[1] not in NAMES):
                     raise ValueError(f"{kind} 存在范围外的年份或账户。")
-                data[row[0]][kind].append([row[i] for i in selected])
-    report = dict(data=data, totals=totals, legacy=legacy, names=NAMES)
+                values = [row[i] for i in selected]
+                if kind == "orders":
+                    extra = ""
+                    if row[status] == "filled":
+                        fee = (Decimal(row[amount]) * Decimal("0.0003")).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+                        extra = str(max(0, 5 - fee))
+                    values.append(extra)
+                data[kind].append(values)
+    report = dict(group=data, periods=periods, legacy=legacy, names=NAMES)
     payload = json.dumps(report, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
     path = folder / "index.html"
     path.write_text(_HTML.replace("__DATA__", payload), encoding="utf-8", newline="\n")
@@ -88,7 +100,7 @@ _HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>2023–2026 · 四年三策略净值与交易复核</title>
+<title>2023–2026 · 10 万元跨年连续账户复核</title>
 <style>
 *{box-sizing:border-box}
 :root{--ink:#152f45;--dim:#506879;--rule:#d9e3e8;--aqua:#006c65;--cloud:#eff5f7}
@@ -212,6 +224,10 @@ details{margin-top:10px}summary{cursor:pointer;font-weight:600}
 #chartCard,#records,section{scroll-margin-top:55px}#annual .code:before{display:none}}
 #returns button{border:0;font-size:12px;padding:6px 8px;font-weight:600}#returns td{padding:3px 4px}
 #returns button:hover{box-shadow:inset 0 0 0 1px var(--aqua)}
+#friction button,#rollover button,#segments button{font-weight:600;padding:2px 8px;color:var(--aqua)}
+#base{margin-top:7px}#concentration{margin:8px 0;padding:8px 12px;border-left:3px solid #bd6a18;background:#fffaee}#segments tr.tier>*{border-top:2px solid #c9d8df}
+#segments th,#segments td{padding:5px 7px}
+@media(max-width:640px){#switcher .tabs{flex-wrap:nowrap;gap:3px}#switcher button{font-size:12px;padding:5px 6px}}
 </style>
 </head>
 <body>
@@ -219,22 +235,22 @@ details{margin-top:10px}summary{cursor:pointer;font-weight:600}
 <div id="heading">
 <header>
  <div><div class="stamp">A 股策略研究　/　实验 41　·　2023–2026</div>
- <h1>三种策略的四年表现</h1>
- <p class="note">每期独立本金 100 万元　·　上年末沪深 300 时点池　·　2026 年只计 1–11 月</p></div>
- <div class="tabs"><a href="#comparison">四年总表</a><a href="#combined">累计与风险</a><a href="#prior">旧口径</a><a href="#sample">样本覆盖</a><a href="#records">逐笔复核</a></div>
+ <h1>10 万元跨年回测 · 三策略对比</h1>
+ <p class="note">2023-01-03 至 2026-11-30　·　946 个交易日　·　每组只投入一次，跨年续持</p></div>
+ <div class="tabs"><a href="#combined">全期表现</a><a href="#friction">小资金约束</a><a href="#comparison">分年表现</a><a href="#prior">旧口径</a><a href="#sample">样本覆盖</a><a href="#records">逐笔复核</a></div>
 </header>
 <div class="banner flex spread">
- <div><strong>等权年均净收益</strong><p id="verdict">四期收益简单平均，2026 年不折算全年</p></div>
+ <div><strong>全期累计净收益</strong><p id="verdict">含持仓市值与应收股息，已扣费用及滑点</p></div>
  <div id="totals"></div>
 </div>
 </div>
 <div id="switcher" class="flex spread">
  <div class="tabs" role="group" aria-label="切换净值与年度明细">
-  <button data-year="2023">2023</button><button data-year="2024">2024</button>
+  <button data-year="all">全期</button><button data-year="2023">2023</button><button data-year="2024">2024</button>
   <button data-year="2025">2025</button><button data-year="2026">2026 · 1–11 月</button>
   <span class="note" id="shortPeriod"></span>
  </div>
- <div class="tabs"><a href="#chartCard">净值图</a><a href="#metrics">仓位与换手</a><a href="#costs">成本拆解</a><a href="#records">交易明细</a></div>
+ <div class="tabs"><a href="#chartCard">净值图</a><a href="#rollover">跨年处理</a><a href="#costs">成本拆解</a><a href="#records">交易明细</a></div>
 </div>
 <div id="overview">
 <div class="hero">
@@ -242,132 +258,140 @@ details{margin-top:10px}summary{cursor:pointer;font-weight:600}
   <div class="flex spread"><h2><span class="panel-year"></span>　组合净值</h2><small id="period"></small></div>
   <div id="legend"></div>
   <svg id="chart" role="slider" aria-label="按交易日查看组合净值" aria-valuemin="0" tabindex="0"></svg>
-  <div class="flex spread"><select id="asof" aria-label="选择交易日"></select><small>图例切换曲线，点图锁定日期</small><button id="leadersOnDay">当日前五 →</button><button id="inspect">当日持仓 →</button></div>
+  <div class="flex spread"><select id="asof" aria-label="选择交易日"></select><small>点击图例显隐，点击曲线锁定日期</small><button id="leadersOnDay">当日前五 →</button><button id="inspect">当日持仓 →</button></div>
+  <p id="base" class="note"></p>
  </article>
  <article id="leaderboard">
-  <div class="flex spread"><h2>各期净收益</h2><small id="pool"></small></div>
+  <div class="flex spread"><h2>各年净收益</h2><small id="pool"></small></div>
   <div class="scroll"><table id="annual"></table></div>
-  <div class="flex spread"><h3><span class="panel-year"></span>　风险与交易</h3><small>金额含期末持仓和应收股息</small></div>
+  <div class="flex spread"><h3><span class="panel-year"></span>　风险与交易</h3><small>按平仓笔数计算胜率</small></div>
   <div class="scroll"><table id="checks"></table></div>
  </article>
 </div>
 <div id="drawdownAlert" role="status"></div>
 </div>
-<section id="comparison">
- <div class="flex spread"><h2>四年 × 三策略总表</h2><a href="summary.csv" download>账户汇总 CSV</a></div>
- <p class="note">点击年份查看该期曲线。各期内净收益最高的一格为粗体，星号表示只统计 1–11 月。三组同日历、同股票池，各自独立用款。</p>
- <div class="scroll"><table id="outcome"></table></div>
- <p class="note">持有天数按平仓交易取平均，换手为单边累计倍数，费用及滑点以元计。空仓按收盘无持股的交易日占比计算。每期启用上一年末 20 个交易日预热，期间不交易、不纳入账户统计。2026 年截止 11 月 30 日。</p>
-</section>
 <section id="combined">
- <div class="flex spread"><h2>累计损益与跨年稳定性</h2><a href="aggregate.csv" download>四期汇总 CSV</a></div>
+ <div class="flex spread"><h2>全期表现 · 10 万元连续账户</h2><a href="summary.csv" download>全期汇总 CSV</a></div>
  <div class="scroll"><table id="aggregate"></table></div>
- <p class="note">每种策略分四次投入 100 万元，合计 400 万元。等权年均净收益为四期净收益的算术平均，也等于合计净损益除以 400 万元。收益率之和以 100 万元为分母。每年从空仓启动，未滚动复投。离散度取四期净收益率的总体标准差，最深回撤取其中最大单期回撤幅度。</p>
+ <p class="note">三组各自从空仓开始，只在首日投入 10 万元。全期收益率按期末权益除以 10 万元再减一，等于各年净值增长倍数连乘后减一。回撤从连续账户的历史最高权益计算，跨年保留前高。2026 年只统计至 11 月末，未折算全年。</p>
  <div id="insights" class="steps"></div>
- <p id="stability"></p>
- <p id="concentration"></p>
- <p class="note">稳定性先看盈利期数和最差一期，再看最深回撤和收益离散度，四项分别报告。单期峰值仅描述本次样本的最高净收益。四个观察期的长度、股票池与样本性质均有差异。</p>
+ <p id="stability"></p><p id="concentration"></p>
+ <p class="note">稳定性分项比较盈利年数、最差年度净收益、全期最大回撤与四段收益的总体标准差。爆发力看最佳年度。四段长短不同，属于同一账户的连续历史。</p>
+</section>
+<section id="friction">
+ <div class="flex spread"><h2>10 万元账户的整手限制和最低佣金</h2><a href="trades.csv" download>逐笔成交 CSV</a></div>
+ <div class="scroll"><table id="minimum"></table></div>
+ <p id="impact"></p>
+ <p class="note">买入至少 100 股。预算不足一手，或可用现金无法覆盖一手含费支出，均计为不足一手。满仓挤出另计。佣金按成交金额的 0.03% 四舍五入到分，低于 5 元按 5 元收取。补差已计入佣金，按每笔实际收取与比例计费之差求和。可点击笔数复核。</p>
+</section>
+<section id="rollover">
+ <div class="flex spread"><h2>跨年时，哪些持仓延续了下来？</h2><a href="holdings.csv" download>每日持仓 CSV</a></div>
+ <div class="scroll"><table id="carry"></table></div>
+ <p class="note">年末按下一年可用池区分留池和离池。跨年买单按年末信号统计，包含下一交易日未成交的订单。调出持仓于年末收盘排卖，下一交易日开盘尝试成交。原退出信号优先，卖出受阻则保留信号重试。调出数量与按调仓原因成交的笔数可能不同。点击年末持仓数查看当日清单。</p>
+ <p class="note">保留现金、持仓、持有日数、成本和应收股息。留池股票的跨年订单照常执行，离池股票最后一天不再排新买单。新调入股票以此前 20 个交易日预热，最早在入池首日收盘发信号。年内使用固定名单。</p>
+</section>
+<section id="comparison">
+ <div class="flex spread"><h2>年度表现 · 连续账户的四段历史</h2><a href="annual.csv" download>分年汇总 CSV</a></div>
+ <p class="note">年初权益承接上年末，年度净收益为当年权益变动除以年初权益。年内回撤单独从年初权益起算。点击年份查看曲线，粗体为同年最高净收益。星号表示只计 1–11 月。</p>
+ <div class="scroll"><table id="outcome"></table></div>
+ <div class="scroll"><table id="segments"></table></div>
+ <p class="note">胜率、盈亏比和平均持有日按卖出年份统计，跨年平仓计入整笔盈亏及完整持有期。换手为单边倍数，空仓占比按收盘无持股的交易日计算。金额单位均为元。各年期末未平仓继续计价。</p>
 </section>
 <section id="prior">
  <div class="flex spread"><h2>旧口径对照，仅供追溯</h2><a href="legacy.csv" download>旧口径 CSV</a></div>
  <div class="scroll"><table id="legacy"></table></div>
- <p class="note">新减旧的收益差单位为百分点。旧口径取自 #21 与 #37 的独立账户，无上年末预热。2025 年由事后选定的 351 只换为 2024 年末时点池，同时加入预热。2026 年沿用同一份 2025 年末成分，但补齐 20 个预热日，按公告补齐云南白药、华电新能、海天味业的派息，合格数从 242 增至 245。名单、可回测范围与首批信号均可能影响结果。旧数字未计入任何四期合计。</p>
+ <p class="note">旧表来自 #21 和 #37，各年以 100 万元重新空仓启动，未预热。这里保留原数供追溯。2025 年由事后选定的 351 只换为 2024 年末时点池。2026 年沿用 2025 年末名单，按公告补齐云南白药、华电新能、海天味业的派息，合格数从 242 增至 245。起始资金、跨年仓位、预热和样本变化同时影响收益，无法把差异单独归因于某一项。旧账户未纳入连续账本。</p>
 </section>
 <section id="sample">
  <div class="flex spread"><h2>成分、预热与样本性质</h2><small>上年末静态名单，年内不换样</small></div>
  <div class="scroll"><table id="coverageTable"></table></div>
  <p class="note">2023 年使用重建名单。BaoStock 查询 2022 年末只返回 8 月 1 日旧表，按中证指数调样公告（页面 14497）修正 12 月 12 日生效的调样（调出、调入各 15 只），重建结果与两只沪深 300 ETF 年报的指数投资股票清单一致。基金持仓只用来交叉检查，重建结果仍有资料差异风险。其余年份取自 BaoStock 的上年末成分。仅主板股票进入资格核查，点击表中计数可查缺项原因。</p>
+ <p class="note" id="quality"></p><ul id="failures" class="note"></ul>
  <p class="note">成分表与日线行情分别核验。取数受限时使用历史存档和其他免费来源，资料完整性、停牌标记及公司行为覆盖会影响可比范围。具体来源和异常处理参见随附说明及逐只样本清单。</p>
- <p class="note">2023 年为本轮全新样本，2024 年未参与策略设计，但已在 #39 观察过前高突破和名次预算。补齐三只股票的分红资料后，合格股由 247 增至 250，前高突破从 +4.49% 变为 +0.04%，E 收益不变。2025、2026 年均曾用于策略研究，变更池或增加预热不能消除同样本过拟合风险。</p>
+ <p class="note">2023 年为本轮全新样本，2024 年未参与策略设计，但已在 #39 观察过前高突破和名次预算。2024 年补齐三只股票的分红资料后，合格股由 247 增至 250。2025、2026 年均曾用于策略研究，变更池或增加预热不能消除同样本过拟合风险。</p>
 </section>
 <section id="decision">
- <div class="flex spread"><h2>三套冻结规则</h2><small>本轮不调整参数，不跨年携仓</small></div>
+ <div class="flex spread"><h2>三套冻结规则</h2><small>不调整策略参数，年度换池只处理资格变化</small></div>
  <div class="steps">
   <p><b>均线金叉</b><br>MA5 上穿 MA20 发买单。最多持有 10 只，每只预算 10%，按成交额优先。收盘触及 8% 止损或出现死叉时发卖单。</p>
   <p><b>前高突破</b><br>沿用均线金叉，另加收盘突破此前 20 日最高收盘且成交额高于此前 20 日均额的买点。持仓上限、预算及退出与金叉相同。</p>
   <p><b>E 名次预算</b><br>涨幅前五中选昨日跌至少 3%、今收高于前天收盘且成交额高于昨日的反攻股。最多 5 只，按全池原名次分配 24%、22%、20%、18%、16%。</p>
  </div>
- <p class="note">均线金叉更依赖交叉后趋势持续，震荡时容易反复交易。前高突破需要放量创新高后继续上涨，2025 年仅突破买入的已平仓交易合计赚 51,658.97 元，2026 年前 11 个月同类交易合计亏 151,550.95 元。E 依赖急跌后放量收复失地并继续上涨。E 从买入日收盘起，收盘未高于可比买价，或严格低于此前五日最低可比收盘，即发清仓单。</p>
+ <p class="note">均线金叉更依赖交叉后趋势持续，震荡时容易反复交易。前高突破需要放量创新高后继续上涨，假突破会带来额外换手。E 依赖急跌后放量收复失地并继续上涨。E 从买入日收盘起，收盘未高于可比买价，或严格低于此前五日最低可比收盘，即发清仓单。</p>
 </section>
 <section id="effects">
- <div class="flex spread"><h2><span class="panel-year"></span>　E 各名次的成交与盈亏</h2><small>以下各节跟随顶部年份切换</small></div>
+ <div class="flex spread"><h2>E 各名次的成交与盈亏</h2><small>以下汇总均取全期，点击数字进入明细</small></div>
  <div class="steps" id="focus"></div>
  <div class="scroll"><table id="weights"></table></div>
- <p class="note">首仓成交额不含费用，按所选期间累计。净利按实际平仓归属，未平部分在下表另列。金额为元。各档受现金、整手限制和再投资影响。点击平仓笔数查看明细。</p>
+ <p class="note">首仓成交额不含费用，按全期累计。净利按实际平仓归属，未平部分在下表另列。金额为元。各档受现金、整手限制和再投资影响。点击平仓笔数查看明细。</p>
 </section>
 <section id="account">
- <div class="flex spread"><h2><span class="panel-year"></span>　净利润中有多少还在持仓里？</h2><a href="open.csv" download>未平仓 CSV</a></div>
+ <div class="flex spread"><h2>净利润中有多少还在持仓里？</h2><a href="open.csv" download>未平仓 CSV</a></div>
  <div class="scroll"><table id="bridge"></table></div>
  <p class="note">已平净利为已平仓盈利与亏损之和。未平净利按期末市值加归属股息减去含买费成本计算，尚未扣未来卖出成本。点击持仓数看各只股票的贡献。金额均为元。</p>
 </section>
 <section id="winners">
- <div class="flex spread"><h2><span class="panel-year"></span>　盈利仓赚多少，亏损仓亏多少？</h2><small>每笔平均金额为元　·　持有时间为交易日</small></div>
+ <div class="flex spread"><h2>盈利仓赚多少，亏损仓亏多少？</h2><small>每笔平均金额为元　·　持有时间为交易日</small></div>
  <div class="scroll"><table id="payoff"></table></div>
  <p class="note">点击赢、亏笔数筛选平仓。盈亏比为平均盈利除以平均亏损的绝对值。持平计入胜率分母，不进入赢亏均值。单笔损益已计费用、滑点和归属股息。</p>
 </section>
 <section id="tail">
- <div class="flex spread"><h2><span class="panel-year"></span>　前五笔盈利贡献</h2><a href="closed.csv" download>平仓 CSV</a></div>
+ <div class="flex spread"><h2>前五笔盈利贡献</h2><a href="closed.csv" download>平仓 CSV</a></div>
  <div class="scroll"><table id="tails"></table></div>
  <p class="note">点击前五盈利金额看原交易。扣前五后的金额仅在原账本相减，未重跑资金分配。同一股票可多次入列。正利润只加盈利笔，已平净利扣除已平亏损，组合净利还包括未平贡献。分母非正时显示横线。占净利比例可超过 100%。</p>
 </section>
 <section id="spread">
- <div class="flex spread"><h2><span class="panel-year"></span>　平仓净收益率分布</h2><a href="distribution.csv" download>分布 CSV</a></div>
+ <div class="flex spread"><h2>平仓净收益率分布</h2><a href="distribution.csv" download>分布 CSV</a></div>
  <div class="scroll"><table id="distribution"></table></div>
  <p class="note">上行为笔数，下行为这一档的净损益合计（元）。橙色表示亏损，青色表示盈利，颜色越深占该策略平仓笔数越多。点击任一格查明细。方括号含端点，圆括号不含端点。</p>
 </section>
 <section id="expect">
- <div class="flex spread"><h2><span class="panel-year"></span>　平均每笔赚了多少</h2><small>只计已平仓交易　·　按笔等权</small></div>
+ <div class="flex spread"><h2>平均每笔赚了多少</h2><small>只计已平仓交易　·　按笔等权</small></div>
  <div class="scroll"><table id="expectation"></table></div>
  <p class="note">各笔毛收益率减去往返成本率得到净收益率，分母均为含买入费用的归属成本。往返成本包括买卖两侧的费用及实际滑点。每笔等权，不同仓位下平均净收益率与账户总收益可能异号。</p>
 </section>
 <section id="selection">
- <div class="flex spread"><h2><span class="panel-year"></span>　反攻组首仓怎样选股</h2><a href="ranks.csv" download>全池逐日排名 CSV</a></div>
+ <div class="flex spread"><h2>反攻组首仓怎样选股</h2><a href="ranks.csv" download>全池逐日排名 CSV</a></div>
  <p class="note">先排全池，再判断形态和持仓。已持有、条件不符、拒单或满仓都不递补第六名。点击表内数字查看明细。</p>
  <div class="scroll"><table id="flow"></table></div>
- <p class="note">形态通过数包含已持有的股票。通过数减去其中已持有数即为排队数，含末日新单。全池强度相同时先取当日成交额大的股票，再按代码升序排列。<a href="leaders.csv" download>前五判定 CSV</a></p>
+ <p class="note">形态通过数包含已持有的股票。若年末即将离池，即使通过且未持有，也不再排新买单。排队数包含期末新单。全池强度相同时先取当日成交额大的股票，再按代码升序排列。<a href="leaders.csv" download>前五判定 CSV</a></p>
 </section>
 <section id="metrics">
- <div class="flex spread"><h2><span class="panel-year"></span>　持仓节奏与交易结果</h2><a href="summary.csv" download>汇总 CSV</a></div>
+ <div class="flex spread"><h2>持仓节奏与交易结果</h2><a href="summary.csv" download>汇总 CSV</a></div>
  <div class="scroll"><table id="pace"></table></div>
  <div class="scroll"><table id="risk"></table></div>
  <div class="scroll"><table id="idle"></table></div>
- <p class="note">空仓指当日收盘无持股。分母为所选期间的全部开市日，不含预热。另列至少一只股票满足 21 日有效窗口的交易日，三个账户使用相同的有效日。</p>
+ <p class="note">空仓指当日收盘无持股。分母为全期 946 个交易日，不含预热。另列至少一只股票满足 21 日有效窗口的交易日，三个账户使用相同的有效日。</p>
  <p class="note">持有日数按实际卖出与买入之间经过的交易日计算，隔日卖出计 1 日。停牌、跌停或股份尚未解锁都可能延长持有。换手倍数按买卖成交总额的一半除以日均收盘权益。单笔极值按金额和收益率分别统计。</p>
 </section>
 <section id="costs">
- <div class="flex spread"><h2><span class="panel-year"></span>　组合毛收益与成本</h2><small>全期成交路径固定　·　单位为元</small></div>
+ <div class="flex spread"><h2>组合毛收益与成本</h2><small>全期成交路径固定　·　单位为元</small></div>
  <div class="scroll"><table id="cost"></table></div>
  <div class="scroll"><table id="fee"></table></div>
  <p class="note">毛损益按实际净损益加回全部显性费用和成交滑点计算，包含未平仓买入已付成本。费用为佣金、过户费和印花税之和，总成本还含滑点。毛损益非正时占毛利的比例不适用，用横线表示。冻结账本按成交日计算佣金（0.03%，每笔至少 5 元）、过户费（双向 0.001%）和卖方印花税（2023 年 8 月 28 日前为 0.1%，此后为 0.05%）。</p>
 </section>
 <section id="exits">
- <div class="flex spread"><h2><span class="panel-year"></span>　发出卖单后，实际赚了多少</h2><a href="closed.csv" download>平仓 CSV</a></div>
+ <div class="flex spread"><h2>发出卖单后，实际赚了多少</h2><a href="closed.csv" download>平仓 CSV</a></div>
  <p class="note">点击分类中的数字查看对应平仓。每格为盈利笔数 / 平仓笔数，下方是这类交易合计净损益（元）。退出类型只表示收盘时发单的原因，下一次开盘可能跳空，卖单也可能被拒。</p>
  <div class="scroll"><table id="byExit"></table></div>
  <p id="delays" class="note"></p>
 </section>
 <section id="months">
- <div class="flex spread"><h2><span class="panel-year"></span>　月度收益与买入股票数</h2><a href="monthly.csv" download>月度 CSV</a></div>
- <p class="note">第一张表列出各月净收益，点击数值查看对应月份的每日账户。第二张表列出月内买入的不同股票数。</p>
+ <div class="flex spread"><h2>月度净收益</h2><a href="monthly.csv" download>月度收益与买入只数 CSV</a></div>
+ <p class="note">点击任一月份的收益率，查看当月账户。颜色越深表示收益率绝对值越高。最后一年尚无 12 月数据。</p>
  <div class="scroll"><table id="returns"></table></div>
- <div class="scroll"><table id="matrix"></table></div>
- <p class="note">颜色越深，月内实际买入的不同股票越多。点击数字查看当月买入成交。同股月内多次买入只计一只。</p>
 </section>
 <section id="audit">
- <div class="flex spread"><h2><span class="panel-year"></span>　样本覆盖与订单核对</h2><small id="samples"></small></div>
- <div id="coverage"></div>
- <p class="note">仅纳入通过资料完整性检查的主板股票。点击上方状态可核对各股处理原因。<a id="constituents" download>期初成分 CSV</a> · <a id="inventory" download>样本清单 CSV</a></p>
- <p class="note" id="quality"></p>
- <ul id="failures" class="note"></ul>
- <p class="note" id="warmup"></p>
+ <div class="flex spread"><h2>全期订单核对</h2><small id="samples"></small></div>
  <div class="scroll"><table id="auditTable"></table></div>
- <p class="note">扫描量按实际纳入股票数乘当期交易日数计，含已持仓股票。买入差额为买入信号减成交、满仓挤出、拒单和末日新单。首仓差额为买成减平仓笔数和期末持仓数。卖出拒单按尝试次数统计，待卖占用名额直到归零。</p>
+ <p class="note">扫描量按各年实际纳入股票数乘当年交易日数加总，含已持仓股票。买入差额为买入信号减成交、满仓挤出、拒单和末日新单。首仓差额为买成减平仓笔数和期末持仓数。卖出拒单按尝试次数统计，待卖占用名额直到归零。</p>
 </section>
 <section id="records">
- <div class="flex spread"><h2><span class="panel-year"></span>　逐笔与逐日复核</h2><a href="orders.csv" download>全部订单及指标 CSV</a></div>
+ <div class="flex spread"><h2><span id="detail-period"></span>　逐笔与逐日复核</h2><a href="orders.csv" download>全部订单及指标 CSV</a></div>
  <p id="hint" class="note"></p>
  <nav aria-label="数据表"></nav>
  <div class="flex" id="tools">
+  <select id="detail-year" aria-label="明细年份"><option value="all">全期</option></select>
   <select id="strategy" aria-label="策略"><option value="all">全部策略</option></select>
   <select id="kind" aria-label="交易分类"></select>
   <input type="search" placeholder="搜索日期、代码、名称或原因" aria-label="搜索记录" id="search">
@@ -382,7 +406,7 @@ details{margin-top:10px}summary{cursor:pointer;font-weight:600}
  <details><summary>买入、退出及执行细节</summary>
  <p>前高组在五日均线上穿二十日均线时买入，也允许收盘突破此前 20 日最高收盘且成交额高于此前 20 日均额时买入，按成交额降序排队。反攻组先按全池当日涨幅取前五，再要求昨日跌至少 3%、今日收盘严格高过前天且成交额比昨天大。涨幅相同先取成交额大者，再按代码升序。</p>
  <p>前高补充买点及反攻组需要连续 21 个交易日有效窗口，含今日。E 依次检查收盘不高于可比首仓价、严格低于此前五日最低可比收盘，后者允许用到买入前的价格。可比买价按已知因子对齐，含滑点，不含费用。</p>
- <p>各策略每期初空仓。收盘发单，次日开盘先卖再买，买入按 100 股整手，T+1 可卖。双边各 1 tick 不利滑点并受价格边界约束。买单只尝试一次，卖出受阻沿用原信号重试。期末不强平。收盘触发退出不保证下一次开盘的成交价格。</p>
+ <p>各策略仅首次开仓前注入 10 万元。收盘发单，次日开盘先卖再买，买入按 100 股整手，T+1 可卖。双边各 1 tick 不利滑点并受价格边界约束。买单只尝试一次，卖出受阻沿用原信号重试。期末不强平。收盘触发退出不保证下一次开盘的成交价格。</p>
  <p>预算约束成交本金，总支出不得超过现金。订单、持仓和当日有效池以实际可用数据为准。</p>
  </details>
 </footer>
@@ -390,24 +414,31 @@ details{margin-top:10px}summary{cursor:pointer;font-weight:600}
 </main>
 <script>
 'use strict';
-const {data,totals,legacy,names}=__DATA__;
-const $=id=>document.getElementById(id),keys=Object.keys(names),years=Object.keys(data);
+const {group,periods,legacy,names}=__DATA__;
+const $=id=>document.getElementById(id),keys=Object.keys(names),years=Object.keys(periods);
 const colors=['#24699b','#b45413','#7044b4'];
 const num=(v,n=2)=>Number(v).toLocaleString('zh-CN',{minimumFractionDigits:n,maximumFractionDigits:n});
 const count=v=>num(v,0),pct=v=>num(v*100)+'%',signed=v=>(v>0?'+':'')+num(v);
 const fmt=(f,v)=>(v===''||v===undefined)?'—':f(v);
 const label=k=>'<b class="code" style="color:'+colors[keys.indexOf(k)]+'">'+names[k]+'</b>';
 const ranked=['c_weight'];
-const summaries=Object.fromEntries(totals.map(r=>[r.strategy,r]));
+const summaries=group.summary,totals=Object.values(summaries);
+for(const k of ['daily','orders','holdings','dividends','closed','monthly','leaders','open','distribution']){
+  const [fields,...rows]=group[k];
+  group[k]=rows.map(r=>Object.fromEntries(fields.map((s,i)=>[s,r[i]])));
+}
+const cross=r=>r.entry_date.slice(0,4)!==r.exit_date.slice(0,4);
+const periodsLabel=y=>y==='all'?'全期':y+' 年'+(y==='2026'?' 1–11 月':'');
+const matchesYear=(r,yr)=>yr==='all'||r.year===yr;
 const warm={2023:'2022-12-05',2024:'2023-12-04',2025:'2024-12-04',2026:'2025-12-04'};
 const source={2023:'2022-12-12 重建',2024:'2023-12-25',2025:'2024-12-30',2026:'2025-12-29'};
 const scope={2023:'全新样本',2024:'未参与设计，已观察',2025:'曾用于设计，已换池',2026:'曾用于设计，非全年'};
-let group,year;
+let year;
 const cents=value=>Math.round(Number(value)*100);
 const rate=v=>(v>0?'+':'')+pct(v);
 const bands={lt_m10:'低于 −10%',m10_m5:'[−10%, −5%)',m5_m3:'[−5%, −3%)',m3_zero:'[−3%, 0)',flat:'持平',
   zero_3:'(0, 3%)',p3_5:'[3%, 5%)',p5_10:'[5%, 10%)',ge10:'不低于 10%'};
-const reasons={stop:'止损',dead:'死叉',scratch:'未高于首仓价',floor:'跌破五日低点'};
+const reasons={stop:'止损',dead:'死叉',scratch:'未高于首仓价',floor:'跌破五日低点',rebalance:'换池卖出'};
 function exitReason(r){
   if(r.exit_type)return r.exit_type;
   const text=r.exit_reason||r.reason||'';
@@ -429,96 +460,122 @@ function tint(x,emphasis){
 function jumpYear(y){
   return '<button data-jump="'+y+'">'+y+(y==='2026'?' *':'')+'</button>';
 }
-function heading(metric){
-  const chosen=Math.max(...totals.map(r=>+r[metric]));
-  return keys.filter(k=>+summaries[k][metric]===chosen).map(k=>names[k]).join('、')+' '+rate(chosen);
+const titles=arr=>arr.map(k=>names[k]).join('、');
+const best=(rows,f,fn=Math.max)=>{
+  const value=fn(...rows.map(f));
+  return [titles(rows.filter(r=>f(r)===value).map(r=>r.strategy)),value];
+};
+function audit(k,tab,filter,value,y='all'){
+  return '<button data-account="'+k+'" data-sheet="'+tab+'" data-category="'+filter+'" data-range="'+y+'">'+count(value)+'</button>';
 }
 function drawOverview(){
-  const mean=Math.max(...totals.map(r=>+r.mean_return));
-  const e26=data['2026'].summary.c_weight;
-  const priorE=cents(summaries.c_weight.total_pnl)-cents(e26.net_pnl);
-  $('concentration').textContent='E 的收益集中在最后一期。前三年累计 '+signed(priorE/100)+
-    ' 元，2026 年 1–11 月净损益 '+signed(e26.net_pnl)+' 元。其中盈利最高的五笔平仓合计 '+
-    num(e26.top5_pnl)+' 元。四期均值对这几笔交易很敏感。';
+  const [lead,peak]=best(totals,r=>+r.net_return);
   $('totals').innerHTML=keys.map(k=>{
     const r=summaries[k];
-    return '<div><span>'+names[k]+'</span><strong class="'+(+r.mean_return===mean?'peak':'')+'">'+
-      rate(r.mean_return)+'</strong></div>';
+    return '<div><span>'+names[k]+'</span><strong class="'+(+r.net_return===peak?'peak':'')+'">'+
+      rate(r.net_return)+'</strong><span>期末 '+num(r.end_equity)+' 元</span></div>';
   }).join('');
-  const rows=[],annual=[],cohorts=[];
+  const rows=[],annual=[],cohorts=[],segments=[],carry=[];
+  const sample=(y,status)=>group.inputs.filter(r=>r.year===y&&r.status===status);
   for(const y of years){
-    const s=data[y].summary,top=Math.max(...keys.map(k=>+s[k].net_return));
+    $('detail-year').add(new Option(periodsLabel(y),y));
+    const s=periods[y],top=Math.max(...keys.map(k=>+s[k].net_return));
     annual.push(tr([jumpYear(y),...keys.map(k=>tint(s[k].net_return,+s[k].net_return===top))]));
+    const days=group.daily.filter(r=>r.year===y&&r.strategy===keys[0]);
+    const last=days.at(-1).date;
+    const next=new Set(sample(String(+y+1),'success').map(r=>r.code));
     keys.forEach((k,i)=>{
       const r=s[k];
       rows.push(tr([jumpYear(y),label(k),tint(r.net_return,+r.net_return===top),pct(r.max_drawdown),
         fmt(pct,r.win_rate),fmt(num,r.payoff),fmt(num,r.avg_hold),num(r.turnover),num(r.costs),pct(r.empty_ratio),
-        num(r.end_equity)],i?'':'tier'));
+        num(r.initial_cash),signed(r.net_pnl),num(r.end_equity)],i?'':'tier'));
+      segments.push(tr([jumpYear(y),label(k),count(r.trades),audit(k,'rejected','lot',r.lot_rejections,y),
+        audit(k,'trades','minimum',r.min_commissions,y),num(r.min_extra),count(r.closed),
+        audit(k,'closed','cross',r.cross_year,y),audit(k,'trades','rebalance',r.forced_sells,y)],i?'':'tier'));
+      if(y===years.at(-1))return;
+      const end=group.daily.find(d=>d.strategy===k&&d.date===last);
+      const held=group.holdings.filter(d=>d.strategy===k&&d.date===last);
+      const kept=held.filter(d=>next.has(d.symbol)).length;
+      const queued=group.orders.filter(d=>d.strategy===k&&d.signal_date===last&&d.side==='BUY').length;
+      carry.push(tr([last,label(k),num(end.equity),num(end.cash),num(end.market_value),num(end.receivable),
+        '<button data-positions="'+last+'" data-key="'+k+'">'+held.length+'</button>',kept,held.length-kept,queued]));
     });
-    const n=status=>data[y].inputs.filter(r=>r.status===status).length;
-    const inspect=status=>'<button data-source="'+y+'" data-filter="'+status+'">'+n(status)+'</button>';
-    const days=data[y].daily.slice(1).filter(r=>r[0]===keys[0]);
+    const inspect=status=>audit('all','inputs',status,sample(y,status).length,y);
     cohorts.push(tr([y+(y==='2026'?' *':''),scope[y],'<a href="inputs/hs300_'+y+'.csv" download>'+source[y]+'</a>',
-      warm[y],days[0][1]+' 至 '+days.at(-1)[1],s.ma_cross.days,
+      warm[y],days[0].date+' 至 '+last,s.ma_cross.days,
       '<a href="inputs/'+y+'.csv" download>300</a>',...['success','skipped','failed'].map(inspect)]));
   }
   table('annual',['年度',...keys.map(label)],annual);
-  table('outcome',['年度','策略','净收益','最大回撤','胜率','盈亏比','平均持有日','换手倍数','费用＋滑点','空仓占比','期末权益'],rows);
+  table('carry',['年末','策略','权益','现金','持仓市值','应收','持仓数','留池','离池','跨年买单'],carry);
+  table('outcome',['年度','策略','净收益','年内回撤','胜率','盈亏比','平均持有日','换手倍数','费用＋滑点','空仓占比','年初权益','净损益','年末权益'],rows);
+  table('segments',['年度','策略','成交','不足一手','佣金补差笔数','补差（元）','平仓','跨年平仓','换池卖出'],segments);
   table('coverageTable',['年度','样本性质','成分表日期','预热起始','统计交易日区间','天数','成分','纳入','跳过','失败'],cohorts);
-  table('aggregate',['策略','盈利期数','等权年均','净损益合计（元）','期末权益合计（元）','收益率之和','最差单期','最佳单期','最深回撤','收益离散度'],
-    keys.map(k=>{
-      const r=summaries[k];
-      return tr([label(k),r.positive_periods+' / '+r.periods,rate(r.mean_return),signed(r.total_pnl),num(r.total_end_equity),
-        rate(r.sum_return),rate(r.worst_return),rate(r.best_return),pct(r.worst_drawdown),pct(r.stdev_return)]);
-    }));
-  const peak=Math.max(...totals.map(r=>+r.best_return));
-  const peakYear=years.filter(y=>keys.some(k=>+data[y].summary[k].net_return===peak)).join('、');
-  const highest=field=>Math.max(...totals.map(r=>+r[field]));
-  const low=Math.min(...totals.map(r=>+r.stdev_return));
-  const wins=highest('positive_periods');
-  const narrow=keys.filter(k=>+summaries[k].stdev_return===low);
-  const profitable=keys.filter(k=>+summaries[k].positive_periods===wins);
-  const lead=narrow.filter(k=>profitable.includes(k)&&+summaries[k].worst_drawdown===highest('worst_drawdown')&&
-        +summaries[k].worst_return===highest('worst_return'));
-  const titles=arr=>arr.map(k=>names[k]).join('、');
-  const blocks=[
-    ['盈利期数最多',titles(profitable)+' '+wins+' / 4','净收益为正的期间数量，持平不计。'],
-    ['最差一期净收益最高',heading('worst_return'),'按各策略最低的单期净收益比较。'],
-    ['最佳一期净收益最高',heading('best_return'),peakYear+' 年，按实际区间统计，未年化。']
-  ];
-  $('insights').innerHTML=blocks.map(([title,value,note])=>'<p><b>'+title+'</b><br><strong>'+value+
-    '</strong><br><span class="note">'+note+'</span></p>').join('');
-  const shallow=keys.filter(k=>+summaries[k].worst_drawdown===highest('worst_drawdown'));
-  $('stability').textContent='再看回撤和波动，'+titles(shallow)+'的最深回撤最小（'+pct(highest('worst_drawdown'))+'），'+
-    titles(narrow)+'的收益离散度最小（'+pct(low)+'）。'+(lead.length?titles(lead)+'在盈利期数、最低单期净收益、最深回撤和收益离散度四项中均居首或并列第一。':
-      '没有一种策略在盈利期数、最低单期净收益、最深回撤和收益离散度四项中都领先。');
-  table('legacy',['年度','策略','来源','旧池 → 新池','旧净收益','新净收益','新减旧（百分点）','旧回撤','新回撤','旧胜率','新胜率'],
+  const skipped=group.inputs.filter(r=>r.status!=='success');
+  const excluded=skipped.filter(r=>r.board!=='MAINBOARD').length;
+  $('quality').textContent='四年合计 '+count(group.inputs.length)+' 条年度成分记录，其中 '+count(excluded)+' 条超出主板范围。';
+  for(const r of skipped.filter(r=>r.board==='MAINBOARD')){
+    const li=document.createElement('li');
+    li.textContent=r.year+' 年　'+r.code+' '+r.name+'　'+dict.status[r.status]+'　'+r.reason;
+    $('failures').append(li);
+  }
+  drawTable('aggregate',[['期末权益','end_equity'],['净收益','net_return',rate],['最大回撤','max_drawdown',pct],
+    ['净损益','net_pnl',signed],['胜率','win_rate',pct],['盈亏比','payoff'],['平均持有日','avg_hold'],
+    ['换手倍数','turnover'],['费用＋滑点','costs'],['空仓占比','empty_ratio',pct]]);
+  drawTable('minimum',[['买成','buys',count],['买入拒单','rejected_buys',count],
+    ['其中不足一手',r=>audit(r.strategy,'rejected','lot',r.lot_rejections)],['买卖合计','trades',count],
+    ['佣金补差笔数',r=>audit(r.strategy,'trades','minimum',r.min_commissions)],
+    ['占成交',r=>pct(r.min_commissions/r.trades)],['补差（元）','min_extra'],['补差占本金',r=>pct(r.min_extra/r.initial_cash)],
+    ['跨年平仓',r=>audit(r.strategy,'closed','cross',r.cross_year)],
+    ['换池卖出',r=>audit(r.strategy,'trades','rebalance',r.forced_sells)]]);
+  const [high,amount]=best(totals,r=>+r.min_extra);
+  $('impact').textContent=high+'累计佣金补差最多，合计 '+num(amount)+' 元，占初始资金的 '+pct(amount/100000)+'。';
+  const stats=keys.map(k=>{
+    const returns=years.map(y=>+periods[y][k].net_return);
+    const mean=returns.reduce((a,b)=>a+b)/4;
+    return {strategy:k,wins:returns.filter(v=>v>0).length,low:Math.min(...returns),
+      high:Math.max(...returns),dd:+summaries[k].max_drawdown,
+      stdev:Math.sqrt(returns.reduce((s,v)=>s+(v-mean)**2,0)/4)};
+  });
+  const [wins,n]=best(stats,r=>r.wins),[stable,low]=best(stats,r=>r.low);
+  const [burst,highest]=best(stats,r=>r.high),[tight,stdev]=best(stats,r=>r.stdev,Math.min);
+  const [shallow,dd]=best(stats,r=>r.dd);
+  const when=years.filter(y=>keys.some(k=>+periods[y][k].net_return===highest)).join('、');
+  const blocks=[['盈利年数最多',wins+'　'+n+' / 4'],['最差年度收益最高',stable+'　'+rate(low)],
+    ['单年最高收益',burst+'　'+rate(highest)+'（'+when+'）']];
+  $('insights').innerHTML=blocks.map(([title,value])=>'<p><b>'+title+'</b><br><strong>'+value+'</strong></p>').join('');
+  $('stability').textContent=shallow+'全期最大回撤最小（'+pct(dd)+'），'+tight+'年度收益离散度最低（'+pct(stdev)+'）。';
+  $('stability').textContent+=' 各策略年度收益离散度为'+stats.map(r=>names[r.strategy]+' '+pct(r.stdev)).join('、')+'。';
+  const e=summaries.c_weight,last=periods['2026'].c_weight;
+  $('concentration').textContent='全期净收益以'+lead+'居首（'+rate(peak)+'）。截至 2025 年末，E 累计损益为 '+
+    signed(last.initial_cash-e.initial_cash)+' 元，2026 年前 11 个月净损益为 '+signed(last.net_pnl)+
+    ' 元。全期盈利最大的五笔平仓合计 '+num(e.top5_pnl)+' 元，从原账本扣除这五笔后净损益为 '+
+    signed(e.net_pnl-e.top5_pnl)+' 元。该计算没有重新分配仓位。';
+  table('legacy',['年度','策略','来源','旧池 → 新池','旧净收益','连续账户年收益','旧回撤','年内回撤','旧胜率','新胜率'],
     ['2025','2026'].flatMap(y=>keys.map(k=>{
-      const a=legacy.find(r=>r.year===y&&r.strategy===k),b=data[y].summary[k];
+      const a=legacy.find(r=>r.year===y&&r.strategy===k),b=periods[y][k];
       return tr([jumpYear(y),label(k),a.source==='#21'?'#21':'#37',a.symbols+' → '+b.symbols,
-        rate(a.net_return),rate(b.net_return),signed((b.net_return-a.net_return)*100),
-        pct(a.max_drawdown),pct(b.max_drawdown),fmt(pct,a.win_rate),fmt(pct,b.win_rate)]);
+        rate(a.net_return),rate(b.net_return),pct(a.max_drawdown),pct(b.max_drawdown),fmt(pct,a.win_rate),fmt(pct,b.win_rate)]);
     })));
   document.querySelectorAll('[data-jump]').forEach(b=>b.onclick=()=>{
     loadReport(b.dataset.jump);
     if(b.closest('table').id!=='annual')$('chartCard').scrollIntoView();
   });
-  document.querySelectorAll('[data-source]').forEach(b=>b.onclick=()=>{
-    loadReport(b.dataset.source);
-    lookup('all','inputs',b.dataset.filter);
+  document.querySelectorAll('[data-account]').forEach(b=>b.onclick=()=>{
+    const d=b.dataset;lookup(d.account,d.sheet,d.category,d.range);
+  });
+  document.querySelectorAll('[data-positions]').forEach(b=>b.onclick=()=>{
+    const d=b.dataset;lookup(d.key,'holdings','',d.positions.slice(0,4),{key:'date',prefix:d.positions});
   });
 }
-function describe(){
-  const s=group.summary;
-  const peak=Math.max(...keys.map(k=>+s[k].net_return));
-  const leaders=keys.filter(k=>+s[k].net_return===peak).map(k=>names[k]).join('、');
-  const draw=Math.max(...keys.map(k=>+s[k].max_drawdown));
-  const best=keys.filter(k=>+s[k].max_drawdown===draw).map(k=>names[k]).join('、');
-  $('drawdownAlert').textContent=year+' 年　'+leaders+'的净收益最高（'+rate(peak)+'），'+best+'的最大回撤最小'+
-     '（'+pct(draw)+'）。E 空仓 '+s.c_weight.empty_days+' 天，'+
-     '前五笔盈利占正利润 '+fmt(pct,s.c_weight.top5_positive_share)+'。';
-  $('shortPeriod').textContent=scope[year]+'　·　切换本期曲线与明细';
-  document.querySelectorAll('.panel-year').forEach(a=>a.textContent=year+' 年'+(year==='2026'?' 1–11 月':''));
+function describe(s){
+  const [leaders,peak]=best(Object.values(s),r=>+r.net_return);
+  const [namesDD,draw]=best(Object.values(s),r=>+r.max_drawdown);
+  $('drawdownAlert').textContent=periodsLabel(year)+'　'+leaders+'的净收益最高（'+rate(peak)+'），'+namesDD+'的最大回撤最小'+
+     '（'+pct(draw)+'）。E 空仓占比为 '+pct(s.c_weight.empty_ratio)+'。';
+  $('shortPeriod').textContent=(scope[year]||'946 个交易日')+'　·　切换曲线与明细';
+  $('base').textContent=year==='all'?'净值按各账户权益除以初始 10 万元计算，竖线标记年度交界。':
+     '年度曲线按各自年初权益归一，持仓与现金延续。逐日账户中的净值和回撤始终取全期口径。';
+  document.querySelectorAll('.panel-year').forEach(a=>a.textContent=periodsLabel(year));
   document.querySelectorAll('[data-year]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.year===year));
   document.querySelectorAll('#annual [data-jump]').forEach(b=>b.closest('tr').classList.toggle('selected',b.dataset.jump===year));
 }
@@ -536,34 +593,19 @@ for(const k of keys){
 }
 const hidden=new Set();
 let series,lines,index,universe,pinned=false;
-function drawTable(id,cols){
+function drawTable(id,cols,summary=summaries){
   const head=cols.map(([s])=>'<th>'+s+'</th>').join('');
   const rows=keys.map(k=>{
-    const row=group.summary[k];
+    const row=summary[k];
     const cells=cols.map(([,f,format=num])=>'<td>'+(typeof f==='function'?f(row):fmt(format,row[f]))+'</td>');
     return '<tr><td>'+label(k)+'</td>'+cells.join('')+'</tr>';
   });
   $(id).innerHTML='<thead><tr><th>策略</th>'+head+'</tr></thead><tbody>'+rows.join('')+'</tbody>';
 }
-function drawMonths(){
-  const months=[...new Set(group.monthly.map(r=>r.month))].sort();
-  const peak=Math.max(1,...group.monthly.map(r=>+r.unique_buys));
-  $('matrix').innerHTML='<thead><tr><th>策略</th>'+months.map(m=>'<th>'+Number(m.slice(-2))+' 月</th>').join('')+
-    '</tr></thead><tbody>'+keys.map(k=>'<tr><td>'+label(k)+'</td>'+months.map(m=>{
-      const r=group.monthly.find(row=>row.strategy===k&&row.month===m);
-      const val=+r.unique_buys,bg=val?(.04+.30*val/peak):0;
-      return '<td style="background:rgba(0,145,123,'+bg+')"><button data-month="'+m+'" data-key="'+k+
-        '" title="'+names[k]+' '+m+' · 买入 '+r.buys+' 笔 · 净收益 '+pct(r.net_return)+'">'+count(val)+'</button></td>';
-    }).join('')+'</tr>').join('')+'</tbody>';
-  $('matrix').querySelectorAll('button').forEach(b=>b.onclick=()=>{
-    $('strategy').value=b.dataset.key;$('search').value='';
-    openTab('trades');$('kind').value='BUY';specific={key:'trade_date',prefix:b.dataset.month};
-    filter();$('records').scrollIntoView();
-  });
-}
-function lookup(k,key,kind=''){
+function lookup(k,key,kind='',yr='all',constraint=null){
+  $('detail-year').value=yr;
   $('strategy').value=k;$('search').value='';openTab(key);
-  $('kind').value=kind;filter();$('records').scrollIntoView();
+  $('kind').value=kind;specific=constraint;filter();$('records').scrollIntoView();
 }
 function drawExits(){
   const head='<thead><tr><th>策略</th>'+Object.values(reasons).map(r=>'<th>'+r+'</th>').join('')+
@@ -585,7 +627,7 @@ function drawExits(){
   $('byExit').querySelectorAll('button').forEach(b=>b.onclick=()=>lookup(b.dataset.key,'closed',b.dataset.reason));
 }
 function drawSelection(){
-  const filters={all:'前五记录',qualified:'形态通过',held:'通过且已持有',queued:'首仓排队',filled:'首仓买成',
+  const filters={all:'前五记录',qualified:'形态通过',held:'通过且已持有',leaving:'年末离池',queued:'首仓排队',filled:'首仓买成',
     squeezed:'挤出',rejected:'拒单',end:'末日新单'};
   const header=Object.values(filters).map(t=>'<th>'+t+'</th>').join('');
   const rows=ranked.map(k=>{
@@ -593,7 +635,7 @@ function drawSelection(){
     const passed=leaders.filter(r=>r.qualified==='1');
     const summary=group.summary[k];
     const counts=[leaders.length,passed.length,passed.filter(r=>r.held==='1').length,
-      leaders.filter(r=>r.queued==='1').length,summary.buys,summary.squeezed,
+      passed.filter(r=>r.held==='0'&&r.queued==='0').length,leaders.filter(r=>r.queued==='1').length,summary.buys,summary.squeezed,
       summary.rejected_buys,summary.end_buys];
     const cells=Object.keys(filters).map((f,i)=>'<td><button data-select="'+f+'" data-key="'+k+
       '" aria-label="'+names[k]+' '+filters[f]+' '+counts[i]+'">'+count(counts[i])+'</button></td>');
@@ -601,7 +643,7 @@ function drawSelection(){
   });
   $('flow').innerHTML='<thead><tr><th>反攻组</th>'+header+'</tr></thead><tbody>'+rows.join('')+'</tbody>';
   $('flow').querySelectorAll('button').forEach(b=>b.onclick=()=>{
-    const choice=b.dataset.select;
+    const choice=b.dataset.select;$('detail-year').value='all';
     $('strategy').value=b.dataset.key;$('search').value='';
     const table=({filled:'trades',squeezed:'squeezed',rejected:'rejected',end:'end'})[choice];
     openTab(table||'leaders');
@@ -633,22 +675,21 @@ function drawChanges(){
   $('weights').querySelectorAll('button').forEach(b=>b.onclick=()=>lookup('c_weight','closed',b.dataset.filter));
 }
 function drawCalendar(){
-  const months=[...new Set(group.monthly.map(r=>r.month))].sort();
-  table('returns',['策略',...months.map(m=>Number(m.slice(-2))+' 月')],keys.map(k=>{
-    const byMonth=group.monthly.filter(r=>r.strategy===k);
-    return tr([label(k),...months.map(m=>{
-      const month=byMonth.find(r=>r.month===m);
+  const months=Array.from({length:12},(_,i)=>i+1);
+  table('returns',['年度 · 策略',...months.map(m=>m+' 月')],years.flatMap(yr=>keys.map(k=>{
+    const byMonth=group.monthly.filter(r=>r.strategy===k&&r.year===yr);
+    return tr([yr+'　'+label(k),...months.map(m=>{
+      const month=byMonth.find(r=>Number(r.month.slice(-2))===m);
+      if(!month)return '—';
       const value=+month.net_return;
       const fill=value>0?'0,143,117':value<0?'189,75,21':'97,126,144';
-      return '<button data-month="'+m+'" data-key="'+k+'" style="background:rgba('+fill+','+
-        Math.min(.35,.04+Math.abs(value)*1.4)+')" title="净损益 '+signed(month.net_pnl)+' 元，点击查看每日账户">'+
+      return '<button data-month="'+month.month+'" data-key="'+k+'" style="background:rgba('+fill+','+
+        Math.min(.35,.04+Math.abs(value)*1.4)+')" title="净损益 '+signed(month.net_pnl)+' 元，买入 '+month.unique_buys+' 只">'+
         rate(value)+'</button>';
     })]);
-  }));
+  })));
   $('returns').querySelectorAll('button').forEach(b=>b.onclick=()=>{
-    $('strategy').value=b.dataset.key;$('search').value='';
-    openTab('daily');specific={key:'date',prefix:b.dataset.month};
-    filter();$('records').scrollIntoView();
+    const m=b.dataset.month;lookup(b.dataset.key,'daily','',m.slice(0,4),{key:'date',prefix:m});
   });
 }
 function drill(r,kind,value){
@@ -685,21 +726,25 @@ function drawPayoff(){
   $('distribution').querySelectorAll('button').forEach(b=>b.onclick=()=>lookup(b.dataset.key,'closed',b.dataset.band));
 }
 function loadReport(y){
-  year=y;group=data[y];describe();
-  universe=new Map(group.inputs.map(r=>[r.code,r.name]));
-  for(const k of ['daily','orders','holdings','dividends','closed','monthly','leaders','open','distribution']){
-    if(!Array.isArray(group[k][0]))continue;
-    const [fields,...rows]=group[k];
-    group[k]=rows.map(r=>Object.fromEntries(fields.map((s,i)=>[s,r[i]])));
-  }
-  series=keys.map(k=>group.daily.filter(r=>r.strategy===k));
-  drawExits();
-  drawSelection();drawPayoff();drawChanges();drawCalendar();
+  year=y;
+  const selected=y==='all'?summaries:periods[y];
+  describe(selected);
+  series=keys.map(k=>group.daily.filter(r=>r.strategy===k&&matchesYear(r,y)).map(r=>({
+      date:r.date,nav:+r.equity/selected[k].initial_cash
+  })));
   const days=series[0];
   $('period').textContent=days[0].date+' — '+days.at(-1).date+'　·　'+days.length+' 个交易日';
-  $('pool').textContent='沪深 300　纳入 '+group.summary.ma_anchor_break.symbols+' 只';
+  $('pool').textContent=(y==='all'?'全期去重 ':'纳入 ')+selected.ma_cross.symbols+' 只';
   $('asof').replaceChildren(...days.map(d=>new Option(d.date,d.date)));
-  drawTable('checks',[['净收益','net_return',rate],['最大回撤','max_drawdown',pct],['胜率','win_rate',pct],['盈亏比','payoff']]);
+  drawTable('checks',[['净收益','net_return',rate],['最大回撤','max_drawdown',pct],['胜率','win_rate',pct],['盈亏比','payoff']],selected);
+  index=days.length-1;pinned=false;
+  hidden.clear();$('legend').querySelectorAll('button').forEach(b=>b.classList.remove('off'));
+  $('detail-year').value=y;
+  draw();reset();
+}
+function drawDetails(){
+  universe=new Map(group.inputs.map(r=>[r.year+r.code,r.name]));
+  drawExits();drawSelection();drawPayoff();drawChanges();drawCalendar();
   const preciseRate=v=>num(v*100,3)+'%';
   drawTable('expectation',[['平均毛收益率','mean_gross_rate',preciseRate],['平均往返成本率','mean_cost_rate',preciseRate],
     ['平均净收益率','expect_return',preciseRate],['平均净利（元）','expect_pnl',signed],
@@ -717,38 +762,12 @@ function loadReport(y){
   drawTable('cost',[['毛收益','gross_return',pct],['毛损益','gross_pnl',signed],['净收益','net_return',pct],
     ['净损益','net_pnl',signed],['总成本','costs'],['占本金','cost_ratio',pct],['费用 / 毛利','fee_share',pct],['总成本 / 毛利','cost_share',pct]]);
   drawTable('fee',[['佣金','commission'],['过户费','transfer_fee'],['印花税','stamp_tax'],['显性费用合计','fees'],['实际滑点','slippage']]);
-  drawMonths();
-  $('coverage').replaceChildren();
-  $('failures').replaceChildren();
-  $('constituents').href='inputs/hs300_'+year+'.csv';
-  $('inventory').href='inputs/'+year+'.csv';
-  $('warmup').textContent='预热从 '+warm[year]+' 开始，共 20 个交易日，仅用于历史窗口。统计从 '+days[0].date+
-     ' 到 '+days.at(-1).date+'，共 '+days.length+' 日，期末不强平。';
-  const n=k=>group.inputs.filter(r=>r.status===k).length;
-  $('samples').textContent='冻结清单 '+group.inputs.length+' 只　·　纳入 '+n('success')+'　·　跳过 '+n('skipped')+'　·　失败 '+n('failed');
-  for(const [status,title] of Object.entries(dict.status)){
-    const button=document.createElement('button');
-    button.dataset.status=status;button.textContent=title+' '+n(status)+' 只';
-    button.onclick=()=>lookup('all','inputs',status);
-    $('coverage').append(button);
-  }
-  const accepted=group.inputs.filter(r=>r.status==='success');
-  const total=key=>count(accepted.reduce((sum,r)=>sum+Number(r[key]),0));
-  $('quality').textContent='纳入样本合计 '+total('bars')+' 条日线，'+total('actions')+' 条公司行为，'+
-    total('suspended')+' 个停牌股票日，'+total('st_days')+' 个 ST 股票日。此处计数包含预热期。';
-  for(const r of group.inputs.filter(r=>r.status!=='success'&&r.board==='MAINBOARD')){
-    const item=document.createElement('li');
-    item.textContent=dict.status[r.status]+'　'+r.code+' '+r.name+'　'+r.reason;
-    $('failures').append(item);
-  }
+  $('samples').textContent='累计扫描 '+count(summaries.ma_cross.scanned)+' 个股票日 / 策略';
   drawTable('auditTable',[['扫描天数','scan_days',count],['扫描量','scanned',count],['买入信号','buy_signals',count],
     ['买成','buys',count],
     ['挤出','squeezed',count],['买拒单','rejected_buys',count],['末日买','end_buys',count],
     ['买入差额',r=>count(r.buy_signals-r.buys-r.squeezed-r.rejected_buys-r.end_buys)],['卖成','sells',count],
     ['卖拒单','rejected_sells',count],['末日卖','end_sells',count],['首仓差额',r=>count(r.buys-r.closed-r.end_positions)]]);
-  index=days.length-1;pinned=false;
-  hidden.clear();$('legend').querySelectorAll('button').forEach(b=>b.classList.remove('off'));
-  draw();reset();
 }
 const svg=$('chart');
 let left,x,y;
@@ -771,8 +790,11 @@ function draw(){
   }
   let previous=-100;
   days.forEach((d,i)=>{
-    if((!i||days[i-1].date.slice(5,7)!==d.date.slice(5,7))&&x(i)-previous>44){
-      body+=`<text x="${x(i)}" y="${h-7}" text-anchor="middle">${Number(d.date.slice(5,7))}月</text>`;
+    const boundary=!i||days[i-1].date.slice(0,4)!==d.date.slice(0,4);
+    if(year==='all'&&boundary&&i)body+='<line x1="'+x(i)+'" x2="'+x(i)+'" y1="12" y2="'+bottom+'" stroke="#9cadbf" stroke-dasharray="3 3"/>';
+    if((year==='all'?boundary:!i||days[i-1].date.slice(5,7)!==d.date.slice(5,7))&&x(i)-previous>44){
+      const text=year==='all'?d.date.slice(0,4):Number(d.date.slice(5,7))+'月';
+      body+='<text x="'+x(i)+'" y="'+(h-7)+'" text-anchor="middle">'+text+'</text>';
       previous=x(i);
     }
   });
@@ -814,6 +836,7 @@ svg.onkeydown=e=>{
 };
 window.addEventListener('resize',draw);
 const labels={
+  year:'年度',min_extra:'最低佣金补差',
   target_weight:'本金预算',board:'板块',bars:'日线条数',actions:'公司行为数',st_days:'ST 日数',
   entry_aligned:'可比首仓价',low5:'此前五日低点',peak_close:'持仓最高收盘',exit_close:'退出信号收盘',
   prior1:'前一日收盘',prior2:'前两日收盘',prior3:'前三日收盘',prior4:'前四日收盘',prior5:'前五日收盘',
@@ -842,23 +865,23 @@ const tabs={
   closed:['平仓配对','strategy symbol entry_date exit_date hold_days net_pnl net_return top5_rank band exit_type entry_aligned exit_close peak_close low5 strength pool_rank pool_size up5 gross_rate cost_rate fees slippage exit_reason entry_reason entry_price exit_price quantity entry_signal entry_rank exit_signal delay_days entry_quantity entry_cost_total exit_proceeds_net dividend_income'],
   leaders:['全池前五','date strategy symbol pool_rank pool_size strength qualified held queued up5 close_t c1 c2 c5 high20 signal_amount avg_amount prev_amount'],
   monthly:['月度轮动','strategy month unique_buys buys sells turnover fees slippage net_pnl net_return end_equity'],
-  trades:['逐笔成交',cols+' quantity raw_open fill_price slippage total_fee net_pnl net_return exit_type entry_aligned close_t peak_close low5 held_at_signal reason amount cash_after position_after signal_amount commission transfer_fee stamp_tax','filled'],
+  trades:['逐笔成交',cols+' quantity raw_open fill_price slippage total_fee commission min_extra net_pnl net_return exit_type entry_aligned close_t peak_close low5 held_at_signal reason amount cash_after position_after signal_amount transfer_fee stamp_tax','filled'],
   squeezed:['满仓挤出',cols+' signal_amount reason detail','squeezed'],
   rejected:['执行拒单',cols+' detail reason signal_amount close_t entry_aligned peak_close low5 held_at_signal','rejected'],
   end:['末日新信号','strategy signal_date symbol side rank trigger target_weight strength pool_rank pool_size up5 reason signal_amount close_t entry_aligned peak_close low5 held_at_signal','end'],
   holdings:['每日持仓','date strategy symbol entry_date hold_days shares sellable close market_value entry_aligned peak_close low5 prior1 prior2 prior3 prior4 prior5 suspended is_st'],
   daily:['每日账户','date strategy nav equity cash market_value receivable drawdown positions pool_size usage buys sells squeezed entitled paid'],
   dividends:['股息送转','strategy symbol record_date ex_date pay_date settled_date shares_entitled cash_div_per_share gross_cash_amount bonus_shares bonus_ratio share_listing_date'],
-  inputs:['样本清单','code name board status reason bars actions suspended st_days']
+  inputs:['样本清单','year code name board status reason bars actions suspended st_days']
 };
-const moneyFields='avg_amount prev_amount entry_price exit_price entry_cost_total exit_proceeds_net dividend_income raw_open slippage fees turnover end_equity signal_amount fill_price amount total_fee cash_after net_pnl market_value cash receivable equity paid entitled gross_cash_amount commission transfer_fee stamp_tax'.split(' ');
+const moneyFields='min_extra avg_amount prev_amount entry_price exit_price entry_cost_total exit_proceeds_net dividend_income raw_open slippage fees turnover end_equity signal_amount fill_price amount total_fee cash_after net_pnl market_value cash receivable equity paid entitled gross_cash_amount commission transfer_fee stamp_tax'.split(' ');
 const rates=['target_weight','net_return','drawdown','usage','gross_rate','cost_rate','strength'];
 const flag={True:'是',False:'否',1:'是',0:'否'};
 const dict={strategy:names,band:bands,exit_type:reasons,side:{BUY:'买',SELL:'卖'},trigger:{...names,golden:'金叉',extra:'突破',both:'重合',exit:'退出'},
  board:{MAINBOARD:'主板',CHINEXT:'创业板',STAR:'科创板',OTHER:'其他'},status:{success:'纳入',skipped:'跳过',failed:'失败'},suspended:flag,is_st:flag,qualified:flag,held:flag,queued:flag};
-function cell(k,v){
+function cell(k,v,r){
   if(v===''||v===undefined) return '—';
-  if(k==='symbol') return v+' '+(universe.get(v)||'');
+  if(k==='symbol') return v+' '+(r.name||universe.get(r.year+v)||'');
   if(tab==='inputs'&&k==='suspended')return v;
   if(dict[k]) return dict[k][v]??v;
   if(k==='strength') return num(v*100,4)+'%';
@@ -877,7 +900,7 @@ function render(){
     const row=body.insertRow();
     for(const k of columns){
       const td=row.insertCell();
-      td.textContent=cell(k,k==='exit_type'?exitReason(r):r[k]);
+      td.textContent=cell(k,k==='exit_type'?exitReason(r):r[k],r);
       if(['reason','detail','entry_reason','exit_reason'].includes(k)) td.className='long';
       if(moneyFields.includes(k)||rates.includes(k)) td.className='n';
       if(k==='strategy') td.style.color=colors[keys.indexOf(r[k])];
@@ -889,7 +912,9 @@ function render(){
     td.textContent='没有符合条件的记录';
   }
   const pages=Math.ceil(visible.length/pageSize);
-  $('count').textContent=year+' 年　·　共 '+count(visible.length)+' 条';
+  const title=periodsLabel($('detail-year').value);
+  $('detail-period').textContent=title;
+  $('count').textContent=title+'　·　共 '+count(visible.length)+' 条';
   $('page').textContent=(pages?page+1:0)+' / '+pages;
   $('prev').disabled=!page;
   $('next').disabled=page+1>=pages;
@@ -903,6 +928,7 @@ function filter(){
   columns=fields.split(' ');
   const heading=k=>{
     if(tab==='inputs'&&k==='reason')return '处理原因';
+    if(tab==='inputs'&&k==='year')return '样本年';
     if(tab==='inputs'&&k==='suspended')return '停牌日数';
     if(k==='net_pnl'&&tab==='open')return '未平净利';
     if(k==='net_pnl'&&tab==='monthly')return '月度净损益';
@@ -911,9 +937,13 @@ function filter(){
   $('columns').innerHTML='<tr>'+columns.map(k=>'<th>'+heading(k)+'</th>').join('')+'</tr>';
   $('strategy').disabled=tab==='inputs';
   visible=group[status?'orders':tab].filter(r=>{
-    if(status&&r.status!==status) return false;
+    if(!matchesYear(r,$('detail-year').value)||status&&r.status!==status)return false;
     if(specific&&!r[specific.key].startsWith(specific.prefix))return false;
     const kind=$('kind').value;
+    if(kind==='cross'&&!cross(r))return false;
+    if(kind==='lot'&&(r.side!=='BUY'||!r.detail.startsWith('INSUFFICIENT_CASH')))return false;
+    if(kind==='minimum'&&!(+r.min_extra>0))return false;
+    if(kind==='leaving'&&(r.qualified!=='1'||r.held!=='0'||r.queued!=='0'))return false;
     if(kind==='held'&&(r.held!=='1'||r.qualified!=='1'))return false;
     if(['qualified','queued'].includes(kind)&&r[kind]!=='1')return false;
     if(kind==='unqualified'&&r.qualified!=='0')return false;
@@ -928,7 +958,7 @@ function filter(){
     if(kind in reasons&&kind!==exitReason(r))return false;
     if(kind in bands&&kind!==r.band)return false;
     if(r.strategy&&key!=='all'&&key!==r.strategy) return false;
-    return !query||columns.some(k=>String(dict[k]?cell(k,r[k]):k==='symbol'?cell(k,r[k]):r[k]??'').toLowerCase().includes(query));
+    return !query||columns.some(k=>String(dict[k]||k==='symbol'?cell(k,r[k],r):r[k]??'').toLowerCase().includes(query));
   });
   if($('kind').value==='top5') visible.sort((a,b)=>+a.top5_rank- +b.top5_rank);
   page=0;
@@ -940,23 +970,28 @@ function openTab(key){
     option.disabled=tab==='leaders'&&option.value!=='all'&&!ranked.includes(option.value);
     if(option.disabled&&option.selected)$('strategy').value='all';
   }
-  const kinds=tab==='closed'?{win:'盈利',loss:'亏损',top5:'前五盈利',overnight:'隔日卖出',overdue:'超过 3 日',
+  const kinds=tab==='closed'?{cross:'跨年平仓',win:'盈利',loss:'亏损',top5:'前五盈利',overnight:'隔日卖出',overdue:'超过 3 日',
      rank1:'全池第 1 名',rank2:'全池第 2 名',rank3:'全池第 3 名',rank4:'全池第 4 名',rank5:'全池第 5 名',...reasons,...bands}
-    :tab==='leaders'?{qualified:'形态通过',unqualified:'形态不符',held:'通过且已持有',queued:'已排队'}
-    :tab==='inputs'?dict.status:['trades','rejected','end'].includes(tab)?{BUY:'买入',SELL:'卖出'}:{};
+    :tab==='leaders'?{qualified:'形态通过',unqualified:'形态不符',held:'通过且已持有',leaving:'年末离池',queued:'已排队'}
+    :tab==='inputs'?dict.status
+    :tab==='trades'?{BUY:'买入',SELL:'卖出',minimum:'触发最低佣金',rebalance:'换池卖出'}
+    :tab==='rejected'?{BUY:'买入',SELL:'卖出',lot:'预算或现金不足一手',rebalance:'换池卖出'}
+    :tab==='end'?{BUY:'买入',SELL:'卖出'}:{};
   $('hint').textContent=tab==='leaders'
     ?'仅列 E 的首仓筛选。先看有效池排名，再判断形态和持仓。'
     :tab==='inputs'?'按所选期间的期初沪深 300 清单逐只展示。日线、公司行为、停牌及 ST 日数均含预热期，未采集的股票各项计数为零。'
-    :tab==='closed'?'盈利排名按净利润金额排序。退出信号的价格均对齐至发出卖单时的可比尺度。原账本未记录的项目留空。'
-    :tab==='open'?'未平净利为期末市值加归属股息减含买费入场成本，未计未来卖出成本。'
+    :tab==='closed'?'年份按卖出日归属。盈利排名按全期净利润金额排序。退出信号的价格均对齐至发出卖单时的可比尺度。原账本未记录的项目留空。'
+    :tab==='open'?'仅列 2026 年 11 月 30 日未平持仓。未平净利为期末市值加归属股息减含买费入场成本，未计未来卖出成本。'
     :tab==='daily'?'组合每日收盘现金、持仓与权益。持仓市值和应收股息均计入权益。'
     :tab==='monthly'?'每月收益以该月起始权益为分母。含在途股息和未平市值。'
     :tab==='dividends'?'按登记日持股列出公司行为。除权、派息与实际到账可能在不同交易日。'
-    :'入场涨幅和全池名次只用于反攻组首仓。峰值从首仓日算起，五日低点不含当日。';
+    :'按执行日归年，无执行日时按信号日归年。入场涨幅和全池名次只用于反攻组首仓。峰值从首仓日算起，五日低点不含当日。';
   $('kind').hidden=!Object.keys(kinds).length;
   $('kind').replaceChildren(new Option('全部分类',''),...Object.entries(kinds).map(([k,v])=>new Option(v,k)));
   document.querySelectorAll('[data-table]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.table===tab));
-  const file=tab==='inputs'?'inputs/'+year:['rejected','end'].includes(tab)?'orders':tab;
+  const yr=$('detail-year').value;
+  const file=tab==='inputs'?(yr==='all'?'':'inputs/'+yr):['rejected','end'].includes(tab)?'orders':tab;
+  $('download').hidden=!file;
   $('download').href=file+'.csv';
   $('download').textContent=file+'.csv';
   $('rows').closest('.scroll').scrollLeft=0;
@@ -973,24 +1008,22 @@ for(const [k,[text]] of Object.entries(tabs)){
   b.onclick=()=>openTab(k);
   document.querySelector('nav').append(b);
 }
+$('detail-year').onchange=()=>openTab(tab);
 $('reset').onclick=reset;
 $('specific').onclick=()=>{specific=null;filter()};
 $('search').oninput=$('strategy').onchange=$('kind').onchange=filter;
 $('prev').onclick=()=>{page--;render()};
 $('next').onclick=()=>{page++;render()};
 function showDay(key){
-  $('strategy').value='all';
-  $('search').value='';
-  openTab(key);
-  specific={key:'date',prefix:series[0][index].date};
-  filter();
-  $('records').scrollIntoView();
+  const d=series[0][index].date;
+  lookup('all',key,'',year,{key:'date',prefix:d});
 }
 $('inspect').onclick=()=>showDay('holdings');
 $('leadersOnDay').onclick=()=>showDay('leaders');
 document.querySelectorAll('[data-year]').forEach(b=>b.onclick=()=>loadReport(b.dataset.year));
 drawOverview();
-loadReport(years[0]);
+drawDetails();
+loadReport('all');
 </script>
 </body>
 </html>

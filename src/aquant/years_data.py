@@ -15,7 +15,7 @@ from aquant.engine.portfolio import Instrument
 from aquant.models import BacktestConfig, CorporateAction, DailyBar, SecurityInfo
 from aquant.runner import classify_lifecycle_skip
 from aquant.strategies import Strategy
-from aquant.strength_study import CASH
+from aquant.rolling import CAPITAL
 
 ROOT = Path("docs/reports/issue41_years")
 DATA = Path("data/issue41")
@@ -58,7 +58,7 @@ def file_digest(path):
 def verify_rules():
     for name, expected in RULE_SHA.items():
         if file_digest(Path(__file__).parent / name) != expected:
-            raise ValueError(f"{name} 与 #37 冻结版本不符，停止样本外验证。")
+            raise ValueError(f"{name} 与 #37 冻结版本不符，停止验证。")
 
 
 def constituents(year, path=None):
@@ -144,7 +144,7 @@ def inventory(root, year):
         if raw["warnings"]:
             row.update(status="failed", reason=" ".join(raw["warnings"]))
             continue
-        config = BacktestConfig(symbol, start, end, CASH)
+        config = BacktestConfig(symbol, start, end, CAPITAL)
         try:
             DailyLedgerEngine().run(config, _Validate(), bars, actions, security, days)
         except UnsupportedScopeError as e:

@@ -1,4 +1,4 @@
-"""用 #41 CSV 独立复核四期时点池、入场排名、资金与权益、持仓、交易成本和累计口径。仅依赖标准库。
+"""用 #41 CSV 独立复核四期时点池、入场排名、资金与权益、持仓、交易成本和跨年连续账本。仅依赖标准库。
 
 以披露的有效池、分数、成交额名次、公司行为和订单为复算起点。原始日线、
 有效股遗漏、未披露的入场前价量、除权原始因子和拒单行情仍须用冻结快照复跑。
@@ -13,11 +13,11 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal as D, ROUND_HALF_UP
 from pathlib import Path
-from statistics import median, pstdev
+from statistics import median
 
 
 DEFAULT = Path(__file__).resolve().parents[1] / "docs/reports/issue41_years"
-INITIAL = D("1000000.00")
+INITIAL = D("100000.00")
 PERIODS = {"2023": ("2022-12-12", 242), "2024": ("2023-12-25", 242),
            "2025": ("2024-12-30", 243), "2026": ("2025-12-29", 219)}
 # 年内交易日按 ISO 日期逐行加 LF，2026 仅到 11 月 30 日。成分与资格清单去 BOM、统一 LF。
@@ -44,24 +44,6 @@ LEGACY_SHA = {
     "#21": "29e2ea3d47c84cfc0b798e2aeaec9d0fa41e20ebb08d28c3361ed98b00d7068f",
     "#37": "169747dad1f045a4664c4ae8a5eff84c5c13c84f1391f87dc87e747a3a45f1db",
 }
-# #39 1693290 与本次 2024 资格表摘要完全相同时，复核可比原列和整张名次表。
-# 若本轮补齐了公司行为或资格表有其他变化，两轮分开核验，不能用旧表覆盖新结果。
-REFERENCE_INPUT_SHA = "dff7e342121be378cd273c3bb3efd9177025cec04277ef64013754640484451f"
-REFERENCE_SHA = {
-    "closed": "a2259a83215b7eeb49a3371a3ba0acd052c68aef6b56e81afbaf55787728f644",
-    "daily": "a6711a66d8721c693a9d93a3438059c5f788a1ef3b5212e89cb14a643361981a",
-    "distribution": "94b1deacdb49ea1d2662759ddb297e80e0f089fac5409a943bebf593fd7760f7",
-    "dividends": "7eb5629ef8d989f3756152b15ac6434f84a9a13f58ec9831646185eecd686753",
-    "holdings": "da840d603bad6c3d898da116309d6728cf4281bd6732507e60705e900d5d6189",
-    "leaders": "4fc68d6efeba732bf90722d304cf758c49cdbe931871b9d79dac9a08e2dc513f",
-    "monthly": "89a00c57fff855e425d8b022bc669c9e062e03dfa57239053662e3b8b6403c6c",
-    "open": "e57fb9cc8740dcc8966c26da85ec8ed456b167d599ee12ffe15cff080c5ee7e4",
-    "orders": "b1465aca96348f7094e759e278c5c20dd3b57d5d5950b945d6c8ae7cdb1756e9",
-    "ranks": "856e83b42013c83f8ce3b2426ae10d3270416f45574cb94955fe219f3dfe1e7b",
-    "squeezed": "9d85785139245a9e6f53ca56f7abebc30db7fc789a955399d86f7c68148c536e",
-    "summary": "3e2b066fbde340f07a789125777a1b82064926cca835a431b504b4fdec5917b5",
-    "trades": "d7f673fd27330c01546552f559df8ae9b116554cd2f65be5164f48511ffd17fa",
-}
 FILL_FIELDS = ("quantity fill_price amount commission transfer_fee stamp_tax total_fee "
                "cash_after position_after net_pnl net_return raw_open slippage entry_cost_total exit_proceeds_net dividend_income").split()
 
@@ -78,7 +60,7 @@ def check(row, **expected):
             # 比例可能因除法与减法次序在 Decimal 末位不同；金额、数量一律精确比较。
             ok = D(value) == ref
             if field in {"net_return", "turnover", "avg_hold", "gross_return", "fee_share", "cost_share",
-                         "gross_rate", "mean_gross_rate", "expect_return", "payoff", "stdev_return"}:
+                         "gross_rate", "mean_gross_rate", "expect_return", "payoff"}:
                 ok = ok or abs(D(value) - ref) < D("1e-22")
         else:
             ok = value == ref
@@ -168,7 +150,7 @@ def budget(order):
 
 
 def anchor_window(days, i, ranks, code):
-    """仅在本年可见连续 20 个涨幅时，反推以今收为 1 的 21 日窗口。"""
+    """仅在可见连续 20 个涨幅时，反推以今收为 1 的 21 日窗口。"""
     if i < 19:
         return None
     prices = [D(1)]
@@ -247,13 +229,13 @@ def check_anchor_exit(row, state, buy, days, i, ranks, events, order, pending):
                 require((old >= 0 > new) == cross, row, "均线死叉时机不符")
 
 
-def audit_orders(orders, days, pool, strategy, ranks):
+def audit_orders(orders, days, pool, strategy, ranks, pools, leaving):
     """按发出日复算候选顺序，按实际尝试日检查先卖后买和退出重试。"""
     attempts = group(orders, "trade_date")
     require(orders == [o for d in [*days, ""] for o in attempts.get((d,), [])], strategy, "尝试日顺序错误")
     by_signal = group(orders, "signal_date", "symbol")
     for (signal, symbol), events in by_signal.items():
-        require(signal in days and symbol in pool, signal, symbol, "交易日或股票池外信号")
+        require(signal in days and symbol in pools[signal[:4]], signal, symbol, "交易日或股票池外信号")
         i = days.index(signal)
         first = events[0]
         side = first["side"]
@@ -262,11 +244,15 @@ def audit_orders(orders, days, pool, strategy, ranks):
             check_entry(first)
         else:
             check(first, **dict.fromkeys(SCORING, ""))
-        if strategy in MOVING_AVERAGES:
+        if first["exit_type"] == "rebalance":
+            require(side == "SELL" and (signal, symbol) in leaving, first, "非调出日发起调出卖单")
+            check(first, **dict.fromkeys((*EVIDENCE[1:], *TRAIL), ""))
+        elif strategy in MOVING_AVERAGES:
             check(first, **dict.fromkeys(EVIDENCE, ""))
         if strategy not in RANKED or initial(first):
             check(first, **dict.fromkeys(TRAIL, ""))
         if side == "BUY":
+            require((signal, symbol) not in leaving, first, "不可在调出前一收盘新发买单")
             require(len(events) == 1, first, "买单重复尝试")
             check(first, target_weight=budget(first))
             if strategy in MOVING_AVERAGES:
@@ -498,7 +484,7 @@ def check_window(row, outside, buy, path, day_events, days, i, ranks, pending):
     return "" if pending else first_exit(close, entry, low)
 
 
-def audit_holds(days, orders, holdings, closed, dividends, pool, strategy, ranks):
+def audit_holds(days, orders, holdings, closed, dividends, pool, strategy, ranks, leaving):
     """按实际买入重建持有时钟。送转股分批退出时，直到余股归零才释放名额。"""
     index = {day: i for i, day in enumerate(days)}
     inventory, residual = {}, {}
@@ -524,7 +510,7 @@ def audit_holds(days, orders, holdings, closed, dividends, pool, strategy, ranks
             signal = order["signal_date"]
             elapsed, delay = i - index[buy["trade_date"]], i - index[signal] - 1
             require(elapsed > delay >= 0, order, "T+1 或延迟错误")
-            if strategy in RANKED:
+            if strategy in RANKED and order["exit_type"] != "rebalance":
                 require(elapsed == int(order["held_at_signal"]) + delay, order, "持仓与重试计日不符")
             row = closed[len(periods)]
             check(row, symbol=code, name=pool[code], entry_signal=buy["signal_date"],
@@ -556,23 +542,30 @@ def audit_holds(days, orders, holdings, closed, dividends, pool, strategy, ranks
             start = buy["trade_date"]
             held = i - index[start] + 1
             check(row, name=pool[symbol], entry_date=start, hold_days=held)
-            order = signals.get((day, symbol))
+            order = signals.pop((day, symbol), None)
+            dropping = (day, symbol) in leaving and symbol not in pending
+            forced = order is not None and order["exit_type"] == "rebalance"
+            require(not dropping or order, row, "调出前一收盘无待卖单")
+            require(not forced or dropping, row, "调出卖单替换了原有退出意图")
             if strategy not in RANKED:
                 check(row, **dict.fromkeys(("entry_aligned", *TRAIL, *PRIORS, "is_st"), ""))
                 check_anchor_exit(row, outside[symbol], buy, days, i, ranks, actions_by_day.get((day, symbol)),
-                                  order, symbol in pending)
+                                  None if forced else order, symbol in pending)
                 if order:
                     pending.add(symbol)
                 continue
             state = outside[symbol]
             why = check_window(row, state, buy, paths[symbol], actions_by_day.get((day, symbol), ()),
                                days, i, ranks, symbol in pending)
-            require(bool(why) == bool(order), row, "未按首次满足条件的收盘发出卖单")
+            require(bool(why) == (bool(order) and not forced), row, "未按首次满足条件的收盘发出卖单")
             require(row["is_st"] == "0" and row["suspended"] in ("False", "True"), row, "交易状态不符")
             if order:
                 pending.add(symbol)
+                if forced:
+                    continue
                 check(order, exit_type=why, held_at_signal=held, close_t=D(row["close"]),
                       **{k: D(row[k]) for k in ("entry_aligned", *TRAIL)})
+    require(not signals, "存在持仓日之外的卖出信号")
     require(len(periods) == len(closed), "平仓记录数量不符")
     return periods
 
@@ -588,7 +581,7 @@ def period_totals(daily, trades, initial):
                 net_return=(end - initial) / initial, end_equity=end)
 
 
-def audit_totals(summary, daily, monthly, trades, periods, symbols):
+def audit_totals(summary, daily, monthly, trades, periods, scanned):
     by_month = defaultdict(list)
     for d in daily:
         by_month[d["date"][:7]].append(d)
@@ -614,7 +607,7 @@ def audit_totals(summary, daily, monthly, trades, periods, symbols):
           avg_hold=D(sum(periods)) / len(periods) if periods else "",
           median_hold=D(median(periods)) if periods else "", max_hold=max(periods, default=""),
           overnight=periods.count(1), overdue=sum(t > 3 for t in periods),
-          scan_days=len(daily), scanned=len(daily) * symbols)
+          scan_days=len(daily), scanned=scanned)
 
 
 def check_open(opened, holdings, book, end, floating):
@@ -681,15 +674,14 @@ def check_distribution(summary, distribution, closed, floating):
 
 
 def audit(summary, daily, holdings, orders, trades, squeezed, dividends, monthly, closed, opened,
-          distribution, pool, calendar, ranks):
+          distribution, annual, pool, calendar, ranks, pools, leaving):
     year, strategy = summary["year"], summary["strategy"]
     slots = 5 if strategy in RANKED else 10
     days = [r["date"] for r in daily]
-    digest = hashlib.sha256("".join(d + "\n" for d in days).encode()).hexdigest()
-    require(digest == calendar, year, strategy, "交易日历不符")
+    require(days == calendar, year, strategy, "交易日历不符")
     require(trades == [o for o in orders if o["status"] == "filled"], year, strategy, "成交明细不符")
     require(squeezed == [o for o in orders if o["status"] == "squeezed"], year, strategy, "挤出明细不符")
-    attempts = audit_orders(orders, days, pool, strategy, ranks)
+    attempts = audit_orders(orders, days, pool, strategy, ranks, pools, leaving)
     marks = group(holdings, "date")
     actions, payments = schedule(dividends, days)
     cash = equity = peak = INITIAL
@@ -744,7 +736,7 @@ def audit(summary, daily, holdings, orders, trades, squeezed, dividends, monthly
           buy_signals=sum(o["side"] == "BUY" for o in orders), squeezed=len(squeezed),
           rejected_buys=counts["BUY", "rejected"], rejected_sells=counts["SELL", "rejected"],
           end_buys=counts["BUY", "end"], end_sells=counts["SELL", "end"], end_positions=len(book))
-    periods = audit_holds(days, orders, holdings, closed, dividends, pool, strategy, ranks)
+    periods = audit_holds(days, orders, holdings, closed, dividends, pool, strategy, ranks, leaving)
     valid = [r for r in daily if int(r["pool_size"]) > 0]
     empty = sum(int(r["positions"]) == 0 for r in daily)
     idle = sum(int(r["positions"]) == 0 for r in valid)
@@ -753,29 +745,29 @@ def audit(summary, daily, holdings, orders, trades, squeezed, dividends, monthly
           expect_pnl=sum(pnls) / n if n else "", expect_return=sum(returns) / n if n else "",
           mean_cost_rate=sum(D(r["cost_rate"]) for r in closed) / n if n else "",
           mean_gross_rate=sum(D(r["gross_rate"]) for r in closed) / n if n else "")
-    audit_totals(summary, daily, monthly, trades, periods, len(pool))
+    audit_totals(summary, daily, monthly, trades, periods, sum(len(pools[d[:4]]) for d in days))
+    audit_annual(summary, annual, daily, orders, trades, closed, pools)
     check_open(opened, holdings, book, days[-1], floating)
     check_distribution(summary, distribution, closed, floating)
-    print(f"{year} {strategy} 账本核对通过，{len(days)} 日，{len(trades)} 笔成交，期末权益 {equity:,.2f} 元")
-    return equity, max_dd
+    print(f"{strategy} 连续账本和年度统计核对通过，{len(days)} 日，{len(trades)} 笔成交，期末权益 {equity:,.2f} 元")
 
 
-def compare_strategies(year, tables, ranks):
+def compare_strategies(tables, ranks):
     """同一只股票同日的公开行情、开盘价和同向成交价在各账户间应一致。"""
     seen = {}
 
     def agree(key, value):
-        require(seen.setdefault(key, value) == value, year, key, "相同股票和日期的行情记录冲突")
+        require(seen.setdefault(key, value) == value, key, "相同股票和日期的行情记录冲突")
 
     for strategy in NAMES:
-        for h in tables["holdings"][year, strategy]:
+        for h in tables["holdings"][strategy]:
             key = h["date"], h["symbol"]
             agree(("收盘", key), D(h["close"]))
             agree(("停牌", key), h["suspended"])
             if strategy in RANKED:
                 agree(("ST", key), h["is_st"])
                 agree(("五日窗口", key), tuple(D(h[k]) for k in PRIORS))
-        for order in tables["orders"][year, strategy]:
+        for order in tables["orders"][strategy]:
             key = order["signal_date"], order["symbol"]
             agree(("成交额", key), D(order["signal_amount"]))
             if strategy in RANKED and initial(order):
@@ -789,7 +781,7 @@ def compare_strategies(year, tables, ranks):
                 agree(("开盘价", order["trade_date"], order["symbol"]), D(order["raw_open"]))
                 agree(("成交价", order["trade_date"], order["symbol"], order["side"]), D(order["fill_price"]))
     for strategy in RANKED:
-        for r in tables["leaders"][year, strategy]:
+        for r in tables["leaders"][strategy]:
             key = r["date"], r["symbol"]
             agree(("成交额", key), D(r["signal_amount"]))
             agree(("收盘", key), D(r["close_t"]))
@@ -808,18 +800,18 @@ def compare_strategies(year, tables, ranks):
                 day, "成交额名次与已披露的金额次序冲突")
 
 
-def audit_crosses(year, tables, days, ranks):
+def audit_crosses(tables, days, ranks, leaving):
     """同时空仓时两种均线法须披露相同的金叉；有足够涨幅记录时核验有无漏单。"""
     checks = []
     for strategy in MOVING_AVERAGES:
-        active = {(h["date"], h["symbol"]) for h in tables["holdings"][year, strategy]}
-        crosses = {(o["signal_date"], o["symbol"]) for o in tables["orders"][year, strategy]
+        active = {(h["date"], h["symbol"]) for h in tables["holdings"][strategy]}
+        crosses = {(o["signal_date"], o["symbol"]) for o in tables["orders"][strategy]
                    if initial(o) and o["trigger"] in {"golden", "both"}}
-        require(not (active & crosses), year, strategy, "持仓期间重复开仓")
+        require(not (active & crosses), strategy, "持仓期间重复开仓")
         checks.append((active, crosses))
     (held_a, signals_a), (held_b, signals_b) = checks
-    require(not ((signals_a ^ signals_b) - held_a - held_b), year, "两组均线金叉意图不一致")
-    # 不用年外价量。按日滚动维护连续有效涨幅，窗口中断后须再次积累 20 条。
+    require(not ((signals_a ^ signals_b) - held_a - held_b), "两组均线金叉意图不一致")
+    # 持续入池的标的保留跨年窗口。按日滚动维护连续有效涨幅，窗口中断后须再次积累 20 条。
     day_index = {day: i for i, day in enumerate(days)}
     windows = {}
     for day, code in sorted(ranks):
@@ -829,7 +821,7 @@ def audit_crosses(year, tables, days, ranks):
             prices = [D(1)]
         prices.append(prices[-1] * (1 + D(ranks[day, code]["score_reclaim"])))
         windows[code] = index, prices[-20:]
-        if len(prices) != 21:
+        if len(prices) != 21 or (day, code) in leaving:
             continue
         old = sum(prices[-6:-1]) / 5 - sum(prices[:-1]) / 20
         new = sum(prices[-5:]) / 5 - sum(prices[1:]) / 20
@@ -850,14 +842,14 @@ def shape(row):
     return prev * 100 <= before * 97 and price > before and amount > last
 
 
-def audit_ranks(year, pool, panels, tables):
+def audit_ranks(pool, panels, tables, pools, leaving):
     """先从有效股重排名次，再检验形态、持仓和买单，禁止从第六名递补。"""
-    days = [r["date"] for r in tables["daily"][year, "ma_anchor_break"]]
+    days = [r["date"] for r in tables["daily"]["ma_anchor_break"]]
     ranks = {(r["date"], r["symbol"]): r for r in panels}
-    require(len(ranks) == len(panels), year, "有效池有重复记录")
+    require(len(ranks) == len(panels), "有效池有重复记录")
     dates = set(days)
     for (day, symbol), r in ranks.items():
-        require(day in dates and symbol in pool, r, "有效股不在当期样本中")
+        require(day in dates and symbol in pools[day[:4]], r, "有效股不在当期样本中")
         require(-1 < D(r["score_reclaim"]), r, "日涨幅不符")
     by_day = group(panels, "date")
     for (day,), stocks in by_day.items():
@@ -865,18 +857,17 @@ def audit_ranks(year, pool, panels, tables):
         for rank, count in sorted(Counter(int(r["amount_rank"]) for r in stocks).items()):
             require(rank == place, day, "成交额名次或并列规则错误")
             place += count
-    require({d for d, in by_day} == dates, year, "20 天预热之后每个交易日须有全池记录")
+    require({d for d, in by_day} == dates, "20 天预热之后每个交易日须有全池记录")
     for strategy in NAMES:
-        for d in tables["daily"][year, strategy]:
+        for d in tables["daily"][strategy]:
             check(d, pool_size=len(by_day[d["date"],]))
-    compare_strategies(year, tables, ranks)
-    audit_crosses(year, tables, days, ranks)
+    compare_strategies(tables, ranks)
+    audit_crosses(tables, days, ranks, leaving)
     for strategy in RANKED:
-        key = year, strategy
         score = "score_reclaim"
-        leaders = group(tables["leaders"].pop(key), "date", "symbol")
-        buys = group((o for o in tables["orders"][key] if initial(o)), "signal_date", "symbol")
-        held = {(h["date"], h["symbol"]) for h in tables["holdings"][key]}
+        leaders = group(tables["leaders"].pop(strategy), "date", "symbol")
+        buys = group((o for o in tables["orders"][strategy] if initial(o)), "signal_date", "symbol")
+        held = {(h["date"], h["symbol"]) for h in tables["holdings"][strategy]}
         for i, day in enumerate(days):
             stocks = by_day[day,]
             ordered = sorted(stocks, key=lambda r: (-D(r[score]), int(r["amount_rank"]), r["symbol"]))
@@ -888,7 +879,7 @@ def audit_ranks(year, pool, panels, tables):
                 leader, = leaders.pop((day, code))
                 qualified = shape(leader)
                 owns = (day, code) in held
-                queued = qualified and not owns
+                queued = qualified and not owns and (day, code) not in leaving
                 price = D(leader["close_t"])
                 check(row, score_reclaim=price / D(leader["c1"]) - 1)
                 check(leader, name=pool[code], pool_size=len(stocks), pool_rank=place,
@@ -906,8 +897,8 @@ def audit_ranks(year, pool, panels, tables):
                     check(buy, trigger=strategy, **{k: leader[k] for k in (
                         "close_t", "c1", "c2", "high20", "avg_amount", "signal_amount", "prev_amount", *SCORING
                     )})
-        require(not leaders and not buys, key, "有多余的前五名记录或买入意图")
-    print(f"{year} 年 {len(ranks):,} 条有效股记录的全池排名、前五名及入队一致")
+        require(not leaders and not buys, strategy, "有多余的前五名记录或买入意图")
+    print(f"四年 {len(ranks):,} 条有效股记录的全池排名、前五名及入队一致")
     return ranks
 
 
@@ -970,55 +961,95 @@ def audit_legacy(folder):
     print("2025、2026 旧口径六行已按 #21、#37 核对，未参与新口径的累计统计")
 
 
-def audit_aggregate(folder, scores):
-    annual = group(rows(folder / "aggregate.csv"), "strategy")
-    for name in NAMES:
-        row, = annual.pop((name,))
-        equities, drawdowns = zip(*(scores[y, name] for y in PERIODS))
-        periods = len(equities)
-        capital = INITIAL * periods
-        net = sum(equities) - capital
-        returns = [equity / INITIAL - 1 for equity in equities]
-        check(row, periods=periods, positive_periods=sum(rate > 0 for rate in returns),
-              total_capital=capital, total_end_equity=sum(equities), total_pnl=net, sum_return=net / INITIAL,
-              mean_return=net / capital, worst_return=min(returns), worst_drawdown=min(drawdowns),
-              best_return=max(returns), stdev_return=pstdev(returns))
-        print(f"{name} 四期净损益 {net:+,.2f} 元，等权平均 {net / capital:+.2%}，最大单期回撤 {min(drawdowns):.2%}")
-    require(not annual, "累计统计含额外的策略")
+def friction(orders, fills, closed):
+    """按每笔实际成交额计提佣金。常规费率恰好算出 5.00 时不算触发最低收费。"""
+    rates = [money(D(t["amount"]) * D("0.0003")) for t in fills]
+    extras = [D(5) - r for r in rates if r < 5]
+    missed = sum(initial(o) and o["status"] == "rejected" and o["detail"].startswith("INSUFFICIENT_CASH")
+                 for o in orders)
+    return dict(lot_rejections=missed,
+                min_commissions=len(extras), min_extra=sum(extras, D(0)),
+                forced_sells=sum(t["exit_type"] == "rebalance" for t in fills),
+                cross_year=sum(r["entry_date"][:4] != r["exit_date"][:4] for r in closed))
+
+
+def audit_annual(summary, annual, daily, orders, trades, closed, pools):
+    """按平仓年份统计胜率与持有期。年度回撤以年初权益为起点，不改变连续账户的净值高点。"""
+    check(summary, **friction(orders, trades, closed))
+    require([r["year"] for r in annual] == list(PERIODS), summary["strategy"], "年度缺失或错序")
+    opening = INITIAL
+    for row in annual:
+        year = row["year"]
+        days, attempts, fills, exits = ([r for r in records if r["year"] == year]
+                                        for records in (daily, orders, trades, closed))
+        totals = period_totals(days, fills, opening)
+        peak, worst = opening, D(0)
+        for d in days:
+            equity = D(d["equity"])
+            peak = max(peak, equity)
+            worst = min(worst, equity / peak - 1)
+        pnls = [D(r["net_pnl"]) for r in exits]
+        wins = [p for p in pnls if p > 0]
+        losses = [p for p in pnls if p < 0]
+        payoff = (sum(wins) / len(wins)) / (-sum(losses) / len(losses)) if wins and losses else ""
+        check(row, symbols=len(pools[year]), days=len(days), initial_cash=opening, max_drawdown=worst,
+              **{k: totals[k] for k in ("end_equity", "net_pnl", "net_return", "turnover")},
+              costs=totals["fees"] + totals["slippage"], trades=len(fills),
+              empty_ratio=D(sum(int(d["positions"]) == 0 for d in days)) / len(days),
+              wins=len(wins), closed=len(exits), win_rate=D(len(wins)) / len(exits) if exits else "",
+              payoff=payoff, avg_hold=sum(D(r["hold_days"]) for r in exits) / len(exits) if exits else "",
+              **friction(attempts, fills, exits))
+        opening = totals["end_equity"]
+
+
+def read_tables(folder):
+    """先核对各表归属年份，再按策略归集，不在跨年处切断事件或重置账户。"""
+    tables = {}
+    fields = {"closed": "exit_date", "daily": "date", "dividends": "ex_date", "holdings": "date",
+              "leaders": "date", "monthly": "month", "orders": "trade_date", "trades": "trade_date",
+              "squeezed": "trade_date"}
+    for name in (*fields, "open", "distribution", "summary", "annual"):
+        table = defaultdict(list)
+        for row in rows(folder / f"{name}.csv"):
+            if name in fields:
+                stamp = row[fields[name]] or row.get("signal_date", "")
+                require(stamp[:4] in PERIODS, name, "记录日期越界")
+                check(row, year=stamp[:4])
+            elif name != "annual":
+                check(row, year="2026" if name == "open" else "all")
+            require(row["strategy"] in NAMES, name, "未知策略")
+            table[row["strategy"]].append(row)
+        tables["opened" if name == "open" else name] = table
+    panels = list(rows(folder / "ranks.csv"))
+    for r in panels:
+        check(r, year=r["date"][:4])
+    return tables, panels
 
 
 def verify(folder=DEFAULT):
     folder = Path(folder)
     audit_legacy(folder)
-    inputs = folder / "inputs"
-    pools = {year: read_inventory(inputs, year) for year in PERIODS}
-    compare_2024 = INVENTORY_SHA["2024"] == REFERENCE_INPUT_SHA
-    tables = {}
-    for name, expected in REFERENCE_SHA.items():
-        keys = ("year",) if name == "ranks" else ("year", "strategy")
-        records = group(rows(folder / f"{name}.csv"), *keys)
-        if compare_2024:
-            baseline = (r for key, group_rows in records.items()
-                        if key[0] == "2024" and (len(key) == 1 or key[1] != "ma_cross") for r in group_rows)
-            require(canonical_digest(baseline) == expected, name, "2024 可比原列与 #39 结果不一致")
-        tables["opened" if name == "open" else name] = records
-    if compare_2024:
-        print("2024 前高突破、E 名次预算和全池排名共 13 张表与 #39 可比原列一致")
-    else:
-        print("2024 资格表摘要与 #39 不同，本次按新范围核账，跳过旧表逐列比对")
+    pools = {y: read_inventory(folder / "inputs", y) for y in PERIODS}
+    names = {}
+    for pool in pools.values():
+        for code, name in pool.items():
+            names.setdefault(code, name)
+    tables, panels = read_tables(folder)
+    days = [r["date"] for r in tables["daily"]["ma_anchor_break"]]
+    require(days == sorted(set(days)) and len(days) == 946, "交易日数量或顺序有误")
+    for year, (_, count) in PERIODS.items():
+        subset = [d for d in days if d[:4] == year]
+        digest = hashlib.sha256("".join(d + "\n" for d in subset).encode()).hexdigest()
+        require(len(subset) == count and digest == CALENDAR_SHA[year], year, "交易日历有误")
+    leaving = {(d, code) for d, nxt in zip(days, days[1:]) if d[:4] != nxt[:4]
+               for code in pools[d[:4]].keys() - pools[nxt[:4]].keys()}
+    ranks = audit_ranks(names, panels, tables, pools, leaving)
     summaries = tables.pop("summary")
-    panels = tables.pop("ranks")
-    scores = {}
-    for year in PERIODS:
-        pool = pools[year]
-        ranks = audit_ranks(year, pool, panels.pop((year,)), tables)
-        for strategy in NAMES:
-            key = year, strategy
-            summary, = summaries.pop(key)
-            records = {name: t.pop(key, []) for name, t in tables.items() if name != "leaders"}
-            scores[key] = audit(summary, pool=pool, calendar=CALENDAR_SHA[year], ranks=ranks, **records)
-    require(not any((panels, summaries, *tables.values())), "发现额外年份或策略")
-    audit_aggregate(folder, scores)
+    require(not tables.pop("leaders"), "存在无关策略的前五名记录")
+    for strategy in NAMES:
+        summary, = summaries[strategy]
+        records = {name: table[strategy] for name, table in tables.items()}
+        audit(summary, pool=names, calendar=days, ranks=ranks, pools=pools, leaving=leaving, **records)
 
 
 if __name__ == "__main__":

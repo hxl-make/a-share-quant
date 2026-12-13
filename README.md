@@ -2,7 +2,7 @@
 
 在个人电脑上本地运行的 A 股量化策略研究与回测软件。
 
-[2023–2026 三策略对比](docs/issue41_years.md) · [离线交互报表](docs/reports/issue41_years/index.html) · [时点名单和复核方法](docs/issue41_methods.md)。2026 年统计至 11 月 30 日。可在仓库根目录运行 `python tools/verify_issue41.py` 独立核对报表。
+[2023–2026 三个 10 万元账户连续回测](docs/issue41_years.md) · [离线交互报表](docs/reports/issue41_years/index.html) · [时点名单和复核方法](docs/issue41_methods.md)。每户只投入一次，跨年滚动至 2026 年 11 月 30 日。可在仓库根目录运行 `python tools/verify_issue41.py` 独立核对报表。
 
 - **零费用**：全部采用免费数据源（BaoStock 主源 + 腾讯不复权历史日线备用），不购买任何付费数据或服务。
 - **本地优先**：原始日线、交易日历、公司行为与冻结快照全部存储在本地单个 DuckDB 文件中，断网可用同一快照精确复现回测。
