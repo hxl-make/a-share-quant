@@ -11,6 +11,7 @@ from aquant.models import BacktestConfig, CorporateAction, DailyBar, OrderIntent
 from aquant.strategies import Strategy, get_strategy
 from aquant.strategies.behavior import golden_at_close, observe, trigger_for
 from aquant.strategies.rotation import ROTATIONS
+from aquant.strength import STRONG, StrongRotation
 
 
 @dataclass(frozen=True)
@@ -41,8 +42,8 @@ class Signal:
 class _Allocation(Strategy):
     """仅改买入预算，信号完全来自原策略。保存 T 收盘的排序依据供次日和期末使用。"""
 
-    def __init__(self, name, weight):
-        self.strategy = get_strategy(name)
+    def __init__(self, name, weight, leaders):
+        self.strategy = StrongRotation(name, leaders) if name in STRONG else get_strategy(name)
         self.name = name
         self.weight = weight
         self.last: Signal | None = None
@@ -59,7 +60,7 @@ class _Allocation(Strategy):
         if order.side == Side.BUY:
             if portfolio.has_position:
                 raise ValueError("组合不支持加仓。")
-            trigger = (self.name.removeprefix("rot_") if self.name in ROTATIONS
+            trigger = (self.name.removeprefix("rot_") if self.name in (*ROTATIONS, *STRONG)
                        else trigger_for(self.name, observe(view), golden_at_close(view)))
             reason = order.reason.split("，首次预算")[0] + f"，组合预算 {self.weight:.2%}"
             order = replace(order, target_weight=self.weight, reason=reason)
@@ -71,7 +72,7 @@ class _Allocation(Strategy):
 def _rank(signals):
     sells = sorted(s for s, v in signals.items() if v.intent.side == Side.SELL)
     buys = sorted((s for s, v in signals.items() if v.intent.side == Side.BUY),
-                  key=lambda s: (-signals[s].turnover, s))
+                  key=lambda s: (signals[s].evidence.get("pool_rank", 0), -signals[s].turnover, s))
     return [(s, None) for s in sells] + [(s, i) for i, s in enumerate(buys, 1)]
 
 
@@ -135,14 +136,22 @@ def _execute(today, streams, openings, strategies, cash, limit):
 
 
 def run_portfolio(instruments: Mapping[str, Instrument], name="ma_cross",
-                  initial_cash=Decimal("1000000.00"), limit=10, weight=Decimal("0.10")):
-    if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS):
+                  initial_cash=Decimal("1000000.00"), limit=None, weight=None, *, leaders=None):
+    if name not in ("ma_cross", "ma_anchor_break", *ROTATIONS, *STRONG):
         raise ValueError("组合只允许登记的策略。")
+    if name in STRONG and leaders is None:
+        raise ValueError("强信号组合需要每日全池排名。")
+    if limit is None:
+        limit = 5 if name in STRONG else 10
+    if weight is None:
+        weight = Decimal("0.20" if name in STRONG else "0.10")
+    selected = {(r["date"], r["symbol"]): r for r in leaders or ()
+                if r["strategy"] == name and r["qualified"] and 1 <= r["pool_rank"] <= 5}
     if not instruments or limit < 1 or not ZERO < weight <= 1 or initial_cash <= ZERO:
         raise ValueError("组合需要股票、正本金、有效持仓上限及预算。")
     result = PortfolioResult()
     symbols = sorted(instruments)
-    strategies = {s: _Allocation(name, weight) for s in symbols}
+    strategies = {s: _Allocation(name, weight, selected) for s in symbols}
     streams, actions = {}, {}
     cash = peak = initial_cash = round_money(initial_cash)
     for s in symbols:

@@ -16,3 +16,6 @@ docs/reports/issue26_dual/inputs/*.csv text eol=lf
 docs/reports/issue29_rotation/*.csv text eol=lf
 docs/reports/issue29_rotation/*.html text eol=lf
 docs/reports/issue29_rotation/inputs/*.csv text eol=lf
+docs/reports/issue31_strength/*.csv text eol=lf
+docs/reports/issue31_strength/inputs/*.csv text eol=lf
+docs/reports/issue31_strength/*.html text eol=lf
