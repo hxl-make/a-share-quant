@@ -4,6 +4,10 @@
 
 ## 当前研究策略与验证进度
 
+**[E 模拟盘使用说明](docs/issue47_paper.md)** · [干跑日报样例](docs/reports/issue47_paper/2026-12-15.md) · [逐日结果](docs/reports/issue47_paper/summary.csv)
+
+验收时运行 `python -m aquant.paper --dry-run 2026-12-01 2026-12-15`。正式模拟由调度方在收盘后运行 `python -m aquant.paper`，以 10 万元在本地记账，不接入实盘。两个账户分目录保存。
+
 **反攻 E 名次预算（`c_weight`）已冻结，待 2027 年新数据检验。** 2023 年 1 月 3 日至 2026 年 11 月 30 日，10 万元连续账户期末 113,684.31 元，累计 +13.68%，最大回撤 −30.45%。2024 年单独样本外检验失败，利润依赖少数交易。现有结果不足以证明能稳定获利。
 
 [当前策略与冻结规则](docs/current_strategy.md) · [17 轮研究总结](docs/research_summary.md) · [合并清单与复核步骤](docs/integration.md) · [四年三账户报表](docs/reports/issue41_years/index.html)
